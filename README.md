@@ -6,7 +6,7 @@
 No Java. No JVM. No garbage collector. One binary, one non-blocking poll loop, eleven protocol versions on the same port.
 
 [![Protocols](https://img.shields.io/badge/protocols-765–775%20(11%20versions)-ff3b5c?style=flat-square)](https://github.com/anomalyco/blood)
-[![Tests](https://img.shields.io/badge/tests-68%20passing-brightgreen?style=flat-square)](#verification)
+[![Tests](https://img.shields.io/badge/tests-69%20passing-brightgreen?style=flat-square)](#verification)
 [![RSS](https://img.shields.io/badge/idle%20RSS-2.5%20MiB-ff8a5c?style=flat-square)](#benchmarks)
 [![Startup](https://img.shields.io/badge/startup-2.4%20ms-ff3b5c?style=flat-square)](#benchmarks)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](#license)
@@ -79,7 +79,7 @@ Measured on this machine — Linux x86-64, Blood 0.0.20.
 - **TNT** — armed fuse, block-breaking blast radius, player and mob damage.
 - **Administration** — operator list, whitelist on/off/add/remove, ban/unban, kick, private messages, player teleport; persisted in `ops.txt`, `whitelist.txt` and `banned.txt`.
 - **Plugin system** — data-driven `plugins/*.plug` files plus external executable plugins (`exec=`, any language), WASM plugins via `wasmtime` (`.wasm`), and a Paper/Spigot JAR bridge hook (`BLOODCRAFT_JAR_BRIDGE`); listed with `/plugins`.
-- **Bedrock networking** — RakNet UDP listener on port 19132 answers server-list ping/pong and the connection handshake (`OpenConnectionRequest1/2`, `ConnectionRequestAccepted`) so Bedrock clients discover and connect to the entry point.
+- **Bedrock networking** — RakNet UDP listener on port 19132 answers server-list ping/pong and the connection handshake (`OpenConnectionRequest1/2`, `ConnectionRequestAccepted`), advertises Bedrock protocol 2259 (1.26.70), and carries the packet-layer encoders for network settings, play status, resource packs and disconnect, following Soulshale’s Bedrock frontend layout.
 - **Proxy forwarding** — `proxy-forwarding=legacy` accepts BungeeCord/Velocity legacy handshake forwarding (host\0ip\0uuid\0username) for backend servers behind a proxy.
 - **Maps** — 128×128 filled-map packet.
 - **Chat & commands** — broadcast chat plus `/help`, `/list`, `/pos`, `/spawn`, `/time`, `/gamemode`, `/dimension`, `/give`, `/heal`, `/damage`, `/kill`, `/craft`, `/smelt`, `/map`, `/stats`, `/advancements`, `/chest`, `/seed`, `/tp`, `/summon`, `/weather`, `/clear`, `/tps`, `/save`, `/xp`, `/difficulty`, `/me`, `/setblock`, `/fill`, `/op`, `/deop`, `/whitelist`, `/ban`, `/unban`, `/kick`, `/msg`.
@@ -155,7 +155,7 @@ bloodcraft/
 
 ```bash
 blood check
-blood test                        # 68 unit tests
+blood test                        # 69 unit tests
 blood build bloodcraft_server.main -o ./bloodcraft
 
 BLOODCRAFT_PORT=25565 BLOODCRAFT_DATA=data/registry ./bloodcraft
@@ -200,7 +200,7 @@ bedrock-enabled=true
 ## Verification
 
 ```bash
-blood test                              # 68 unit tests
+blood test                              # 69 unit tests
 node tools/multi_client.js 25599        # every protocol version, full handshake
 node tools/play_client.js 25599 1.21.4
 node tools/stream_client.js 25599 1.21.4
@@ -214,7 +214,7 @@ Latest results:
 
 | Check | Result |
 |---|---|
-| Unit tests | **68 / 68 PASS** |
+| Unit tests | **69 / 69 PASS** |
 | Multi-version handshake | **11 / 11 PASS** |
 | Chat / commands / dig / place | **PLAY PASS** |
 | Chunk streaming | **STREAM PASS** — 25 → 35 chunks, 10 unloaded |

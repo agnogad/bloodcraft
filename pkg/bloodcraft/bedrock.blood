@@ -19,7 +19,7 @@ fn read_u64_be(b: [u8], at: u64) -> u64 {
 
 /// Builds the MOTD string RakNet carries inside an Unconnected Pong.
 pub fn motd_text(name: str, bedrock_port: u64, players: u64, max: u64) -> str {
-    "MCPE;$name;800;1.21.120;$players;$max;1;Bloodcraft;Survival;1;$bedrock_port;$bedrock_port;"
+    "MCPE;$name;2259;1.26.70;$players;$max;1;Bloodcraft;Survival;1;$bedrock_port;$bedrock_port;"
 }
 
 /// Answers an Unconnected Ping (0x01/0x02) with an Unconnected Pong (0x1c).
@@ -140,6 +140,104 @@ test "RakNet connection request gets accepted" {
     let bytes = ans ?? Vec.new()
     assert bytes[0] == 0x10u8
     assert bytes.len() > 80u64
+}
+
+
+/// Current Bedrock network protocol advertised by the server.
+pub const BEDROCK_PROTOCOL: u64 = 2259u64
+
+fn write_varu32(mut out: std.bytes.Bytes, value: u64) {
+    let v = value
+    loop {
+        let low = v & 0x7fu64
+        let rest = v >> 7u64
+        if rest == 0u64 {
+            out.push_byte(low.to_u8())
+            break
+        }
+        out.push_byte((low | 0x80u64).to_u8())
+        v = rest
+    }
+}
+
+fn write_str(mut out: std.bytes.Bytes, text: str) {
+    bloodcraft.bedrock.write_varu32(mut out, text.len())
+    out.push_str(text)
+}
+
+/// Wraps a Bedrock packet body with the game packet id (0xfe) and packet id.
+pub fn game_packet(packet_id: u64, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 8u64)
+    out.push_byte(0xfeu8)
+    bloodcraft.bedrock.write_varu32(mut out, packet_id)
+    out.push_bytes(body)
+    out.view_of().to_vec()
+}
+
+/// Bedrock `network_settings` (id 143) body for the compression threshold.
+pub fn network_settings(threshold: u16) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    out.push_u16_le(threshold)
+    out.push_u16_le(0u16)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_u32_le(0u32)
+    out.push_byte(0u8)                 // SCTP recovery profile: default (1.26.70+)
+    out.view_of().to_vec()
+}
+
+/// Bedrock `play_status` (id 2) body.
+pub fn play_status(status: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4u64)
+    out.push_u32_be(status)
+    out.view_of().to_vec()
+}
+
+/// Bedrock `disconnect` (id 5) body.
+pub fn disconnect_body(message: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32u64 + message.len())
+    bloodcraft.bedrock.write_varu32(mut out, 0u64)
+    bloodcraft.bedrock.write_varu32(mut out, 0u64)
+    bloodcraft.bedrock.write_str(mut out, message)
+    bloodcraft.bedrock.write_str(mut out, message)
+    out.view_of().to_vec()
+}
+
+/// Bedrock `resource_packs_info` (id 6) with no packs.
+pub fn resource_packs_info() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    for _ in 0..16u64 { out.push_byte(0u8) }
+    bloodcraft.bedrock.write_varu32(mut out, 0u64)
+    out.view_of().to_vec()
+}
+
+/// Bedrock `resource_pack_stack` (id 7) with no packs.
+pub fn resource_pack_stack() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    out.push_byte(0u8)
+    bloodcraft.bedrock.write_varu32(mut out, 0u64)
+    bloodcraft.bedrock.write_str(mut out, "*")
+    out.push_u32_le(0u32)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.view_of().to_vec()
+}
+
+test "bedrock packet layers encode like the protocol layout" {
+    let body = bloodcraft.bedrock.network_settings(256u16)
+    assert body.len() == 11u64
+    assert body[0] == 0u8 && body[1] == 1u8
+    let pkt = bloodcraft.bedrock.game_packet(143u64, body.view_of())
+    assert pkt[0] == 0xfeu8
+    assert pkt[1] == 143u8
+    let disc = bloodcraft.bedrock.disconnect_body("bye")
+    assert disc.len() > 4u64
+    assert bloodcraft.bedrock.resource_pack_stack().len() > 5u64
+    assert bloodcraft.bedrock.play_status(0u32).len() == 4u64
 }
 
 test "a bedrock ping gets a pong with the MOTD" {
