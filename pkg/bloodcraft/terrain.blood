@@ -1,0 +1,421 @@
+namespace bloodcraft.terrain
+
+// Terrain generation: deterministic height map, biomes, caves, trees and
+// small structures. Everything is a pure function of (x, y, z) so any chunk
+// can be generated on demand with no stored world state.
+
+/// Sea level: columns below this are filled with water.
+pub const SEA_LEVEL: i64 = 62i64
+pub const MIN_GROUND: i64 = 55i64
+pub const MAX_GROUND: i64 = 92i64
+
+@overflow(wrap)
+fn hash2(x: i64, z: i64) -> u64 {
+    let h = (x.to_u64() * 0x9E3779B97F4A7C15u64) ^ (z.to_u64() * 0xC2B2AE3D27D4EB4Fu64)
+    h = h ^ (h >> 33u64)
+    h = h * 0xFF51AFD7ED558CCDu64
+    h = h ^ (h >> 33u64)
+    h = h * 0xC4CEB9FE1A85EC53u64
+    h ^ (h >> 33u64)
+}
+
+@overflow(wrap)
+fn hash3(x: i64, y: i64, z: i64) -> u64 {
+    let h = (x.to_u64() * 0x9E3779B97F4A7C15u64) ^ (y.to_u64() * 0xBF58476D1CE4E5B9u64) ^ (z.to_u64() * 0x94D049BB133111EBu64)
+    h = h ^ (h >> 30u64)
+    h = h * 0xBF58476D1CE4E5B9u64
+    h = h ^ (h >> 27u64)
+    h * 0x94D049BB133111EBu64
+}
+
+fn lattice(x: i64, z: i64) -> f64 {
+    (bloodcraft.terrain.hash2(x, z) & 0xFFFFFFu64).to_f64() / 16777216.0f64
+}
+
+fn lattice3(x: i64, y: i64, z: i64) -> f64 {
+    (bloodcraft.terrain.hash3(x, y, z) & 0xFFFFFFu64).to_f64() / 16777216.0f64
+}
+
+fn smooth(t: f64) -> f64 { t * t * (3.0f64 - 2.0f64 * t) }
+fn lerp(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+
+fn noise(x: f64, z: f64, scale: f64) -> f64 {
+    let fx = x / scale
+    let fz = z / scale
+    let x0 = fx.floor().to_i64()
+    let z0 = fz.floor().to_i64()
+    let tx = bloodcraft.terrain.smooth(fx - x0.to_f64())
+    let tz = bloodcraft.terrain.smooth(fz - z0.to_f64())
+    let a = bloodcraft.terrain.lattice(x0, z0)
+    let b = bloodcraft.terrain.lattice(x0 + 1i64, z0)
+    let c = bloodcraft.terrain.lattice(x0, z0 + 1i64)
+    let d = bloodcraft.terrain.lattice(x0 + 1i64, z0 + 1i64)
+    bloodcraft.terrain.lerp(bloodcraft.terrain.lerp(a, b, tx), bloodcraft.terrain.lerp(c, d, tx), tz)
+}
+
+fn noise3(x: f64, y: f64, z: f64, scale: f64) -> f64 {
+    let fx = x / scale
+    let fy = y / scale
+    let fz = z / scale
+    let x0 = fx.floor().to_i64()
+    let y0 = fy.floor().to_i64()
+    let z0 = fz.floor().to_i64()
+    let tx = bloodcraft.terrain.smooth(fx - x0.to_f64())
+    let ty = bloodcraft.terrain.smooth(fy - y0.to_f64())
+    let tz = bloodcraft.terrain.smooth(fz - z0.to_f64())
+    let c000 = bloodcraft.terrain.lattice3(x0, y0, z0)
+    let c100 = bloodcraft.terrain.lattice3(x0 + 1i64, y0, z0)
+    let c010 = bloodcraft.terrain.lattice3(x0, y0 + 1i64, z0)
+    let c110 = bloodcraft.terrain.lattice3(x0 + 1i64, y0 + 1i64, z0)
+    let c001 = bloodcraft.terrain.lattice3(x0, y0, z0 + 1i64)
+    let c101 = bloodcraft.terrain.lattice3(x0 + 1i64, y0, z0 + 1i64)
+    let c011 = bloodcraft.terrain.lattice3(x0, y0 + 1i64, z0 + 1i64)
+    let c111 = bloodcraft.terrain.lattice3(x0 + 1i64, y0 + 1i64, z0 + 1i64)
+    let a = bloodcraft.terrain.lerp(bloodcraft.terrain.lerp(c000, c100, tx), bloodcraft.terrain.lerp(c010, c110, tx), ty)
+    let b = bloodcraft.terrain.lerp(bloodcraft.terrain.lerp(c001, c101, tx), bloodcraft.terrain.lerp(c011, c111, tx), ty)
+    bloodcraft.terrain.lerp(a, b, tz)
+}
+
+/// The ground height at world (x, z).
+pub fn height_at(x: i64, z: i64) -> i64 {
+    let xf = x.to_f64()
+    let zf = z.to_f64()
+    let big = bloodcraft.terrain.noise(xf, zf, 48.0f64)
+    let small = bloodcraft.terrain.noise(xf, zf, 12.0f64)
+    let ridge = 1.0f64 - (bloodcraft.terrain.noise(xf, zf, 96.0f64) - 0.5f64).abs() * 2.0f64
+    let h = 60.0f64 + big * 14.0f64 + small * 4.0f64 + ridge * ridge * 6.0f64
+    let n = h.floor().to_i64()
+    if n < bloodcraft.terrain.MIN_GROUND { bloodcraft.terrain.MIN_GROUND }
+    else if n > bloodcraft.terrain.MAX_GROUND { bloodcraft.terrain.MAX_GROUND }
+    else { n }
+}
+
+pub fn is_water(x: i64, z: i64) -> bool {
+    bloodcraft.terrain.height_at(x, z) < bloodcraft.terrain.SEA_LEVEL
+}
+
+/// Climate value 0..1 used to pick a biome.
+fn climate(x: i64, z: i64) -> (f64, f64) {
+    let temp = bloodcraft.terrain.noise(x.to_f64(), z.to_f64(), 140.0f64)
+    let humid = bloodcraft.terrain.noise(x.to_f64() + 500.0f64, z.to_f64() - 300.0f64, 90.0f64)
+    (temp, humid)
+}
+
+/// The version's biome registry id at (x, z).
+pub fn biome_id(v: bloodcraft.versions.Version, x: i64, z: i64) -> u64 {
+    let h = bloodcraft.terrain.height_at(x, z)
+    let (temp, humid) = bloodcraft.terrain.climate(x, z)
+    if h <= bloodcraft.terrain.SEA_LEVEL { return v.biome_ocean }
+    if h >= 82i64 { return v.biome_windswept_hills }
+    if temp > 0.62f64 && humid < 0.48f64 { return v.biome_desert }
+    if temp < 0.34f64 { return v.biome_snowy_plains }
+    if humid > 0.62f64 { return v.biome_jungle }
+    if humid > 0.50f64 { return v.biome_forest }
+    if h <= bloodcraft.terrain.SEA_LEVEL + 1i64 { return v.biome_beach }
+    v.biome_plains
+}
+
+/// Whether a cave carves away the block at (x, y, z).
+fn is_cave(x: i64, y: i64, z: i64) -> bool {
+    if y < -60i64 || y > 70i64 { return false }
+    let n = bloodcraft.terrain.noise3(x.to_f64(), y.to_f64() * 1.6f64, z.to_f64(), 18.0f64)
+    let n2 = bloodcraft.terrain.noise3(x.to_f64() + 90.0f64, y.to_f64() * 1.6f64, z.to_f64() - 40.0f64, 9.0f64)
+    n > 0.48f64 && n2 > 0.35f64
+}
+
+/// Surface block for a column, including biomes and beaches.
+fn surface_state(v: bloodcraft.versions.Version, x: i64, z: i64, h: i64) -> u64 {
+    let biome = bloodcraft.terrain.biome_id(v, x, z)
+    if biome == v.biome_desert { return v.block_sand }
+    if biome == v.biome_snowy_plains { return v.block_snow_block }
+    if biome == v.biome_windswept_hills && h > 86i64 { return v.block_stone }
+    if h <= bloodcraft.terrain.SEA_LEVEL + 1i64 { return v.block_sand }
+    v.block_grass_block
+}
+
+/// The block state at world (x, y, z), ignoring trees and buildings.
+pub fn block_at(v: bloodcraft.versions.Version, x: i64, y: i64, z: i64) -> u64 {
+    let h = bloodcraft.terrain.height_at(x, z)
+    if y < -64i64 { return v.block_air }
+    if y == -64i64 { return v.block_bedrock }
+    if y > h {
+        if h < bloodcraft.terrain.SEA_LEVEL && y <= bloodcraft.terrain.SEA_LEVEL { return v.block_water }
+        return v.block_air
+    }
+    if y <= h - 4i64 && bloodcraft.terrain.is_cave(x, y, z) { return v.block_air }
+    if y == h { return bloodcraft.terrain.surface_state(v, x, z, h) }
+    if y >= h - 3i64 {
+        let biome = bloodcraft.terrain.biome_id(v, x, z)
+        if biome == v.biome_desert { return v.block_sandstone }
+        if bloodcraft.terrain.biome_id(v, x, z) == v.biome_snowy_plains { return v.block_dirt }
+        return v.block_dirt
+    }
+    let ore = bloodcraft.terrain.hash2(x * 7i64 + y, z * 13i64) & 0xFFu64
+    if ore < 3u64 { return v.block_coal_ore }
+    if ore < 5u64 { return v.block_iron_ore }
+    v.block_stone
+}
+
+fn local_key(dx: i64, y: i64, dz: i64) -> u64 {
+    dx.to_u64() | (dz.to_u64() << 4u64) | ((y + 64i64).to_u64() << 8u64)
+}
+
+fn set_extra(mut extras: Map<u64, u64>, cx: i64, cz: i64, x: i64, y: i64, z: i64, state: u64) {
+    let dx = x - cx * 16i64
+    let dz = z - cz * 16i64
+    if dx < 0i64 || dx >= 16i64 || dz < 0i64 || dz >= 16i64 { return }
+    if y < -64i64 || y >= 320i64 { return }
+    extras.insert(bloodcraft.terrain.local_key(dx, y, dz), state)
+}
+
+/// Adds trees that intersect chunk (cx, cz).
+fn place_trees(v: bloodcraft.versions.Version, cx: i64, cz: i64, mut extras: Map<u64, u64>) {
+    let x0 = cx * 16i64 - 3i64
+    let z0 = cz * 16i64 - 3i64
+    for ddz in 0..22i64 {
+        for ddx in 0..22i64 {
+            let x = x0 + ddx
+            let z = z0 + ddz
+            let h = bloodcraft.terrain.height_at(x, z)
+            if h <= bloodcraft.terrain.SEA_LEVEL { continue }
+            let biome = bloodcraft.terrain.biome_id(v, x, z)
+            let density: u64 = if biome == v.biome_forest || biome == v.biome_jungle || biome == v.biome_taiga {
+                18u64
+            } else if biome == v.biome_plains {
+                70u64
+            } else {
+                0u64
+            }
+            if density == 0u64 { continue }
+            let roll = bloodcraft.terrain.hash2(x * 31i64 + 5i64, z * 17i64 + 3i64) % density
+            if roll != 0u64 { continue }
+            if x < x0 + 3i64 || x > x0 + 18i64 || z < z0 + 3i64 || z > z0 + 18i64 { continue }
+            if bloodcraft.terrain.is_cave(x, h, z) { continue }
+            let trunk = 4u64 + (bloodcraft.terrain.hash2(x, z) % 3u64)
+            for ty in 1..=trunk.to_i64() {
+                bloodcraft.terrain.set_extra(mut extras, cx, cz, x, h + ty, z, v.block_oak_log)
+            }
+            let top = h + trunk.to_i64()
+            for ly in -1..=1i64 {
+                for lz in -2..=2i64 {
+                    for lx in -2..=2i64 {
+                        if lx == 0i64 && lz == 0i64 && ly < 2i64 { continue }
+                        if lx.abs() == 2i64 && lz.abs() == 2i64 && (ly == 1i64 || bloodcraft.terrain.hash2(x + lx, z + lz) % 2u64 == 0u64) { continue }
+                        bloodcraft.terrain.set_extra(mut extras, cx, cz, x + lx, top + ly, z + lz, v.block_oak_leaves)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Adds deterministic village huts every 96 blocks.
+fn place_structures(v: bloodcraft.versions.Version, cx: i64, cz: i64, mut extras: Map<u64, u64>) {
+    let min_x = cx * 16i64 - 8i64
+    let max_x = cx * 16i64 + 23i64
+    let min_z = cz * 16i64 - 8i64
+    let max_z = cz * 16i64 + 23i64
+    let rx0 = if min_x >= 0i64 { min_x / 96i64 } else { (min_x - 95i64) / 96i64 }
+    let rx1 = if max_x >= 0i64 { max_x / 96i64 } else { (max_x - 95i64) / 96i64 }
+    let rz0 = if min_z >= 0i64 { min_z / 96i64 } else { (min_z - 95i64) / 96i64 }
+    let rz1 = if max_z >= 0i64 { max_z / 96i64 } else { (max_z - 95i64) / 96i64 }
+    for rz in rz0..=rz1 {
+        for rx in rx0..=rx1 {
+            let roll = bloodcraft.terrain.hash2(rx * 13i64 + 7i64, rz * 29i64 + 11i64) % 3u64
+            if roll != 0u64 { continue }
+            let bx = rx * 96i64 + 48i64
+            let bz = rz * 96i64 + 48i64
+            let h = bloodcraft.terrain.height_at(bx, bz)
+            if h <= bloodcraft.terrain.SEA_LEVEL + 1i64 { continue }
+            // A 7x7 hut with a floor, four walls, a roof and furniture.
+            for dz in -3i64..=3i64 {
+                for dx in -3i64..=3i64 {
+                    let x = bx + dx
+                    let z = bz + dz
+                    let floor = v.block_oak_planks
+                    bloodcraft.terrain.set_extra(mut extras, cx, cz, x, h + 1i64, z, floor)
+                    for wy in 2i64..=4i64 {
+                        let edge = dx == -3i64 || dx == 3i64 || dz == -3i64 || dz == 3i64
+                        let corner = (dx.abs() == 3i64) && (dz.abs() == 3i64)
+                        if edge && (corner || wy == 4i64) {
+                            bloodcraft.terrain.set_extra(mut extras, cx, cz, x, h + wy, z, v.block_oak_log)
+                        } else if wy < 4i64 {
+                            let doorway = dz == 3i64 && dx == 0i64 && wy < 4i64
+                            if doorway {
+                                bloodcraft.terrain.set_extra(mut extras, cx, cz, x, h + wy, z, v.block_air)
+                            } else {
+                                bloodcraft.terrain.set_extra(mut extras, cx, cz, x, h + wy, z, v.block_oak_planks)
+                            }
+                        }
+                    }
+                    bloodcraft.terrain.set_extra(mut extras, cx, cz, x, h + 5i64, z, v.block_oak_planks)
+                }
+            }
+            bloodcraft.terrain.set_extra(mut extras, cx, cz, bx - 2i64, h + 2i64, bz - 2i64, v.block_crafting_table)
+            bloodcraft.terrain.set_extra(mut extras, cx, cz, bx + 2i64, h + 2i64, bz - 2i64, v.block_chest)
+            bloodcraft.terrain.set_extra(mut extras, cx, cz, bx + 2i64, h + 2i64, bz + 2i64, v.block_furnace)
+            bloodcraft.terrain.set_extra(mut extras, cx, cz, bx - 2i64, h + 3i64, bz, v.block_torch)
+        }
+    }
+}
+
+/// Builds the 24 sections of the chunk at (cx, cz) for version `v`.
+pub fn build_chunk(v: bloodcraft.versions.Version, cx: i64, cz: i64) -> Vec<bloodcraft.world.Section> {
+    let heights = Vec.with_capacity(256u64)
+    for dz in 0..16u64 {
+        for dx in 0..16u64 {
+            let wx = cx * 16i64 + dx.to_i64()
+            let wz = cz * 16i64 + dz.to_i64()
+            heights.push(bloodcraft.terrain.height_at(wx, wz))
+        }
+    }
+    let extras: Map<u64, u64> = Map.new()
+    let mut_extras = extras
+    bloodcraft.terrain.place_trees(v, cx, cz, mut mut_extras)
+    bloodcraft.terrain.place_structures(v, cx, cz, mut mut_extras)
+
+    let out = Vec.with_capacity(bloodcraft.world.SECTIONS)
+    for s in 0..bloodcraft.world.SECTIONS {
+        let y0 = bloodcraft.world.MIN_Y + (s * 16u64).to_i64()
+        let palette = Vec.with_capacity(16u64)
+        let cells = Vec.with_capacity(4096u64)
+        for dy in 0..16u64 {
+            let y = y0 + dy.to_i64()
+            for dz in 0..16u64 {
+                for dx in 0..16u64 {
+                    let wx = cx * 16i64 + dx.to_i64()
+                    let wz = cz * 16i64 + dz.to_i64()
+                    let key = bloodcraft.terrain.local_key(wx - cx * 16i64, y, wz - cz * 16i64)
+                    let state = match mut_extras.lookup(key) {
+                        .Some(extra) => extra,
+                        .None => {
+                            let h = heights[dz * 16u64 + dx]
+                            bloodcraft.terrain.block_for_column(v, wx, y, wz, h)
+                        },
+                    }
+                    let idx = bloodcraft.terrain.palette_index(mut palette, state)
+                    cells.push(idx)
+                }
+            }
+        }
+        if palette.len() == 1u64 {
+            out.push(bloodcraft.world.Section.Single { state: palette[0] })
+        } else {
+            out.push(bloodcraft.world.Section.Mixed { palette, cells })
+        }
+    }
+    out
+}
+
+/// Biome ids for the chunk's 24 sections, each a 4x4x4 grid of 64 cells.
+pub fn build_biomes(v: bloodcraft.versions.Version, cx: i64, cz: i64) -> Vec<u64> {
+    let out = Vec.with_capacity(bloodcraft.world.SECTIONS * 64u64)
+    for _s in 0..bloodcraft.world.SECTIONS {
+        for bz in 0..4u64 {
+            for bx in 0..4u64 {
+                let wx = cx * 16i64 + (bx * 4u64).to_i64() + 2i64
+                let wz = cz * 16i64 + (bz * 4u64).to_i64() + 2i64
+                let id = bloodcraft.terrain.biome_id(v, wx, wz)
+                for _by in 0..4u64 {
+                    out.push(id)
+                }
+            }
+        }
+    }
+    out
+}
+
+fn block_for_column(v: bloodcraft.versions.Version, x: i64, y: i64, z: i64, h: i64) -> u64 {
+    if y < -64i64 { return v.block_air }
+    if y == -64i64 { return v.block_bedrock }
+    if y > h {
+        if h < bloodcraft.terrain.SEA_LEVEL && y <= bloodcraft.terrain.SEA_LEVEL {
+            return v.block_water
+        }
+        return v.block_air
+    }
+    if y <= h - 4i64 && bloodcraft.terrain.is_cave(x, y, z) { return v.block_air }
+    if y == h { return bloodcraft.terrain.surface_state(v, x, z, h) }
+    if y >= h - 3i64 {
+        let biome = bloodcraft.terrain.biome_id(v, x, z)
+        if biome == v.biome_desert { return v.block_sandstone }
+        return v.block_dirt
+    }
+    let ore = bloodcraft.terrain.hash2(x * 7i64 + y, z * 13i64) & 0xFFu64
+    if ore < 3u64 { return v.block_coal_ore }
+    if ore < 5u64 { return v.block_iron_ore }
+    v.block_stone
+}
+
+fn palette_index(mut palette: Vec<u64>, state: u64) -> u64 {
+    for i in 0..palette.len() {
+        if palette[i] == state { return i }
+    }
+    palette.push(state)
+    palette.len() - 1u64
+}
+
+test "the same coordinates always give the same height" {
+    let a = bloodcraft.terrain.height_at(10i64, -20i64)
+    let b = bloodcraft.terrain.height_at(10i64, -20i64)
+    assert a == b
+    assert a >= bloodcraft.terrain.MIN_GROUND
+    assert a <= bloodcraft.terrain.MAX_GROUND
+}
+
+test "heights vary across the world" {
+    let a = bloodcraft.terrain.height_at(0i64, 0i64)
+    let b = bloodcraft.terrain.height_at(200i64, 200i64)
+    let c = bloodcraft.terrain.height_at(-150i64, 90i64)
+    assert a != b || b != c
+}
+
+test "a chunk has 24 sections and a bedrock floor" {
+    let v = bloodcraft.versions.of(769u64)
+    let sections = bloodcraft.terrain.build_chunk(v, 0i64, 0i64)
+    assert sections.len() == 24u64
+    let bottom = match sections[0] {
+        .Mixed { palette, .. } => palette.contains(v.block_bedrock),
+        .Single { state } => state == v.block_bedrock,
+    }
+    assert bottom
+}
+
+test "biomes vary across the world" {
+    let v = bloodcraft.versions.of(769u64)
+    let a = bloodcraft.terrain.biome_id(v, 0i64, 0i64)
+    let mut_biomes = Set.new()
+    mut_biomes.insert(a)
+    for i in 0..60i64 {
+        mut_biomes.insert(bloodcraft.terrain.biome_id(v, i * 37i64, i * 53i64))
+    }
+    assert mut_biomes.len() > 1u64
+}
+
+test "caves carve air underground" {
+    let v = bloodcraft.versions.of(769u64)
+    let found = loop (i: i64 = 0i64, hit: bool = false) {
+        if i >= 2000i64 { break hit }
+        let x = (i % 97i64) * 7i64
+        let z = (i / 97i64) * 13i64
+        let y = -40i64 + (i % 31i64)
+        let hit2 = hit || bloodcraft.terrain.block_at(v, x, y, z) == v.block_air
+        continue(i + 1i64, hit2)
+    }
+    assert found
+}
+
+test "chunk extras place at least one tree or structure" {
+    let v = bloodcraft.versions.of(769u64)
+    let logs = 0u64
+    for c in 0..8i64 {
+        let secs = bloodcraft.terrain.build_chunk(v, c, c)
+        for s in 0..secs.len() {
+            match secs[s] {
+                .Mixed { palette, .. } => if palette.contains(v.block_oak_log) { logs += 1u64 },
+                .Single { state } => if state == v.block_oak_log { logs += 1u64 },
+            }
+        }
+    }
+    assert logs > 0u64
+}

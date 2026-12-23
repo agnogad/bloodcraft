@@ -1,0 +1,307 @@
+namespace bloodcraft.world
+
+// Flat-world chunk encoding for Minecraft 1.20.4 through 26.1.
+//
+// A chunk column is 24 sections of 16x16x16 blocks, from y=-64 to y=319.
+// Each section is a palette container: a bits-per-value byte, a palette, and
+// packed 64-bit words. A section that holds one block type uses the single
+// value form (bits 0), which is a few bytes instead of a kilobyte.
+//
+// The wire format of a container changed twice:
+//   1.20.4 - 1.21.4  a varint word count follows the palette, and a single
+//                    value section ends with a zero byte
+//   1.21.5+          no word count and no trailing zero
+//   26.1+            a fluid count sits after the solid block count
+
+/// Block state ids for 1.21.4 (from minecraft-data).
+pub const AIR: u64 = 0u64
+pub const STONE: u64 = 1u64
+pub const GRASS_BLOCK: u64 = 9u64
+pub const DIRT: u64 = 10u64
+pub const BEDROCK: u64 = 85u64
+
+/// Biome id for minecraft:plains in the 1.21.4 biome registry.
+pub const BIOME_PLAINS: u64 = 39u64
+
+/// World height in blocks and sections.
+pub const WORLD_HEIGHT: u64 = 384u64
+pub const SECTIONS: u64 = 24u64
+pub const MIN_Y: i64 = -64i64
+
+/// Ground level: the top solid block sits at y=61, so a player stands at 62.
+pub const GROUND_Y: i64 = 61i64
+pub const SPAWN_Y: f64 = 62.0
+
+/// One section of the world: what block fills it, or a palette when it is mixed.
+pub enum Section {
+    Single { state: u64 }
+    Mixed { palette: Vec<u64>, cells: Vec<u64> }
+}
+
+/// The block state at a given world y, for the flat world.
+pub fn state_at(y: i64) -> u64 {
+    if y < -64i64 { return bloodcraft.world.AIR }
+    if y == -64i64 { return bloodcraft.world.BEDROCK }
+    if y <= 59i64 { return bloodcraft.world.STONE }
+    if y == 60i64 { return bloodcraft.world.DIRT }
+    if y == 61i64 { return bloodcraft.world.GRASS_BLOCK }
+    bloodcraft.world.AIR
+}
+
+/// Builds the 24 sections of the flat world once at startup.
+pub fn build_sections() -> Vec<Section> {
+    let out = Vec.with_capacity(bloodcraft.world.SECTIONS)
+    for s in 0..bloodcraft.world.SECTIONS {
+        let y0 = bloodcraft.world.MIN_Y + (s * 16u64).to_i64()
+        let first = bloodcraft.world.state_at(y0)
+        let uniform = for dy in 0..16u64 {
+            if bloodcraft.world.state_at(y0 + dy.to_i64()) != first { break false }
+        } else { true }
+        if uniform {
+            out.push(Section.Single { state: first })
+        } else {
+            let palette = Vec.with_capacity(8u64)
+            let cells = Vec.with_capacity(4096u64)
+            for dy in 0..16u64 {
+                let st = bloodcraft.world.state_at(y0 + dy.to_i64())
+                let idx = palette_index(mut palette, st)
+                for _ in 0..256u64 {
+                    cells.push(idx)
+                }
+            }
+            out.push(Section.Mixed { palette, cells })
+        }
+    }
+    out
+}
+
+/// Index of `state` in `palette`, appending it when it is new.
+fn palette_index(mut palette: Vec<u64>, state: u64) -> u64 {
+    for i in 0..palette.len() {
+        if palette[i] == state { return i }
+    }
+    palette.push(state)
+    palette.len() - 1u64
+}
+
+/// Bits needed to index a palette of `n` entries, with the 4-bit floor the
+/// client expects for indirect palettes.
+pub fn palette_bits(n: u64) -> u64 {
+    if n <= 1u64 { return 0u64 }
+    loop (b: u64 = 4u64) {
+        if (1u64 << b) >= n { break b }
+        continue(b + 1u64)
+    }
+}
+
+/// Writes one section: solid block count, optional fluid count, then the
+/// palette container in the shape `v` expects.
+pub fn write_section(mut w: bloodcraft.protocol.Writer, s: Section, v: bloodcraft.versions.Version) {
+    let no_prefix = bloodcraft.versions.chunk_no_size_prefix(v)
+    let fluid_count = bloodcraft.versions.chunk_fluid_count(v)
+    match s {
+        Section.Single { state } => {
+            let solid: u64 = if state == bloodcraft.world.AIR { 0u64 } else { 4096u64 }
+            let fluid: u64 = if state == bloodcraft.world.AIR { 0u64 } else { 0u64 }
+            w.u16(solid.to_u16())
+            if fluid_count { w.u16(fluid.to_u16()) }
+            w.u8(0u8)
+            w.varint(state)
+            if !no_prefix { w.u8(0u8) }
+        },
+        Section.Mixed { palette, cells } => {
+            let solid = count_solid(palette, cells)
+            w.u16(solid.to_u16())
+            if fluid_count { w.u16(0u16) }
+            let bits = palette_bits(palette.len())
+            w.u8(bits.to_u8())
+            w.varint(palette.len())
+            for i in 0..palette.len() {
+                w.varint(palette[i])
+            }
+            let per_long = 64u64 / bits
+            let longs = (4096u64 + per_long - 1u64) / per_long
+            if !no_prefix { w.varint(longs) }
+            for li in 0..longs {
+                let base = li * per_long
+                let packed = loop (k: u64 = 0u64, acc: u64 = 0u64) {
+                    if k >= per_long { break acc }
+                    let cell = base + k
+                    if cell >= 4096u64 { break acc }
+                    let v2 = cells[cell]
+                    continue(k + 1u64, acc | (v2 << (k * bits)))
+                }
+                w.i64(packed.to_i64())
+            }
+        },
+    }
+}
+
+fn count_solid(palette: Vec<u64>, cells: Vec<u64>) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..cells.len() {
+        let idx = cells[i]
+        if idx < palette.len() && palette[idx] != bloodcraft.world.AIR {
+            n += 1u64
+        }
+    }
+    n
+}
+
+/// A single-value biome section: 0 bits, the biome id, then a zero byte on
+/// versions that still write the size prefix.
+pub fn write_biome(mut w: bloodcraft.protocol.Writer, biome: u64, v: bloodcraft.versions.Version) {
+    w.u8(0u8)
+    w.varint(biome)
+    if !bloodcraft.versions.chunk_no_size_prefix(v) { w.u8(0u8) }
+}
+
+/// The heightmap NBT the client needs with every chunk: a compound holding
+/// MOTION_BLOCKING, one 9-bit height per column (256 columns, 36 longs).
+/// Used by 1.20.4 - 1.21.4.
+pub fn write_heightmap_nbt(mut w: bloodcraft.protocol.Writer, height: u64) {
+    w.u8(0x0au8)
+    w.u8(0x0cu8)
+    w.u16(15u16)
+    w.bytes(std.bytes.of_str("MOTION_BLOCKING"))
+    w.i32(36i32)
+    for li in 0..36u64 {
+        let packed = loop (k: u64 = 0u64, acc: u64 = 0u64) {
+            if k >= 7u64 { break acc }
+            let col = li * 7u64 + k
+            if col >= 256u64 { break acc }
+            let bit = k * 9u64
+            let fits = if bit + 9u64 <= 64u64 { true } else { false }
+            if fits {
+                continue(k + 1u64, acc | (height << bit))
+            }
+            break acc
+        }
+        w.i64(packed.to_i64())
+    }
+    w.u8(0x00u8)
+}
+
+/// The heightmap array 1.21.5+ uses: a count, then (type, long array) pairs.
+/// Type 4 is motion_blocking in the 1.21.6+ enum; 1.21.5 uses raw varint 4.
+pub fn write_heightmap_array(mut w: bloodcraft.protocol.Writer, height: u64) {
+    w.varint(1u64)          // one heightmap
+    w.varint(4u64)          // motion_blocking
+    w.varint(36u64)         // 36 longs
+    for li in 0..36u64 {
+        let packed = loop (k: u64 = 0u64, acc: u64 = 0u64) {
+            if k >= 7u64 { break acc }
+            let col = li * 7u64 + k
+            if col >= 256u64 { break acc }
+            let bit = k * 9u64
+            let fits = if bit + 9u64 <= 64u64 { true } else { false }
+            if fits {
+                continue(k + 1u64, acc | (height << bit))
+            }
+            break acc
+        }
+        w.i64(packed.to_i64())
+    }
+}
+
+
+/// Writes a mixed or single biome container for 64 cells.
+pub fn write_biome_cells(mut w: bloodcraft.protocol.Writer, cells: Vec<u64>, v: bloodcraft.versions.Version) {
+    let palette = Vec.with_capacity(8u64)
+    for i in 0..cells.len() {
+        let state = cells[i]
+        if !palette.contains(state) { palette.push(state) }
+    }
+    if palette.len() == 1u64 {
+        w.u8(0u8)
+        w.varint(palette[0])
+        if !bloodcraft.versions.chunk_no_size_prefix(v) { w.u8(0u8) }
+        return
+    }
+    let bits = bloodcraft.world.palette_bits(palette.len())
+    w.u8(bits.to_u8())
+    w.varint(palette.len())
+    for i in 0..palette.len() { w.varint(palette[i]) }
+    let per_long = 64u64 / bits
+    let longs = (64u64 + per_long - 1u64) / per_long
+    if !bloodcraft.versions.chunk_no_size_prefix(v) { w.varint(longs) }
+    let indices = Vec.with_capacity(64u64)
+    for i in 0..cells.len() {
+        let state = cells[i]
+        let at = loop (j: u64 = 0u64) {
+            if j >= palette.len() { break 0u64 }
+            if palette[j] == state { break j }
+            continue(j + 1u64)
+        }
+        indices.push(at)
+    }
+    for li in 0..longs {
+        let base = li * per_long
+        let packed = loop (k: u64 = 0u64, acc: u64 = 0u64) {
+            if k >= per_long { break acc }
+            let cell = base + k
+            if cell >= 64u64 { break acc }
+            continue(k + 1u64, acc | (indices[cell] << (k * bits)))
+        }
+        w.i64(packed.to_i64())
+    }
+}
+
+/// Writes the chunk body with per-section biome cells.
+pub fn write_chunk_body_biomes(mut w: bloodcraft.protocol.Writer, sections: Vec<Section>, biomes: Vec<u64>, v: bloodcraft.versions.Version) {
+    for i in 0..sections.len() {
+        bloodcraft.world.write_section(mut w, sections[i], v)
+        let cells = Vec.with_capacity(64u64)
+        let base = i * 64u64
+        for j in 0..64u64 {
+            if base + j < biomes.len() { cells.push(biomes[base + j]) } else { cells.push(bloodcraft.world.BIOME_PLAINS) }
+        }
+        bloodcraft.world.write_biome_cells(mut w, cells, v)
+    }
+}
+
+/// Writes the chunk body: 24 sections, each followed by its biome section.
+pub fn write_chunk_body(mut w: bloodcraft.protocol.Writer, sections: Vec<Section>, v: bloodcraft.versions.Version) {
+    for i in 0..sections.len() {
+        bloodcraft.world.write_section(mut w, sections[i], v)
+        bloodcraft.world.write_biome(mut w, bloodcraft.world.BIOME_PLAINS, v)
+    }
+}
+
+test "flat world has a stone core and an air sky" {
+    let sections = bloodcraft.world.build_sections()
+    assert sections.len() == 24u64
+    let mixed = match sections[0] {
+        .Mixed { .. } => true,
+        .Single { .. } => false,
+    }
+    assert mixed
+    let .Single { state } = sections[10] else { return }
+    assert state == bloodcraft.world.AIR
+}
+
+test "palette bits follow the 4-bit floor" {
+    assert bloodcraft.world.palette_bits(1u64) == 0u64
+    assert bloodcraft.world.palette_bits(2u64) == 4u64
+    assert bloodcraft.world.palette_bits(16u64) == 4u64
+    assert bloodcraft.world.palette_bits(17u64) == 5u64
+}
+
+test "a chunk body is non-empty and starts with a section" {
+    let sections = bloodcraft.world.build_sections()
+    let w = bloodcraft.protocol.Writer.with_capacity(4096u64)
+    bloodcraft.world.write_chunk_body(mut w, sections, bloodcraft.versions.of(769u64))
+    assert w.len() > 100u64
+}
+
+test "the container shape changes at 1.21.5 and 26.1" {
+    let sections = bloodcraft.world.build_sections()
+    let a = bloodcraft.protocol.Writer.with_capacity(4096u64)
+    bloodcraft.world.write_chunk_body(mut a, sections, bloodcraft.versions.of(769u64))
+    let b = bloodcraft.protocol.Writer.with_capacity(4096u64)
+    bloodcraft.world.write_chunk_body(mut b, sections, bloodcraft.versions.of(770u64))
+    let c = bloodcraft.protocol.Writer.with_capacity(4096u64)
+    bloodcraft.world.write_chunk_body(mut c, sections, bloodcraft.versions.of(775u64))
+    assert a.len() != b.len()
+    assert b.len() != c.len()
+}

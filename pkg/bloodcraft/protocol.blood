@@ -1,0 +1,311 @@
+namespace bloodcraft.protocol
+
+// Minecraft Java Edition 1.21.4 wire protocol primitives.
+// Everything here is pure byte work: varints, strings, packet framing.
+
+/// A growable packet buffer. Write fields in order, then frame it.
+pub struct Writer {
+    buf: std.bytes.Bytes,
+}
+
+pub fn Writer.new() -> Writer {
+    Writer { buf: std.bytes.Bytes.with_capacity(256) }
+}
+
+pub fn Writer.with_capacity(cap: u64) -> Writer {
+    Writer { buf: std.bytes.Bytes.with_capacity(cap) }
+}
+
+pub fn Writer.len(w: Writer) -> u64 {
+    w.buf.len()
+}
+
+pub fn Writer.view(w: Writer) -> [u8] {
+    w.buf.view_of()
+}
+
+pub fn Writer.clear(mut w: Writer) {
+    w.buf.clear()
+}
+
+/// Unsigned LEB128, the varint Minecraft uses for lengths and packet ids.
+pub fn Writer.varint(mut w: Writer, value: u64) {
+    loop (v: u64 = value) {
+        let low = v & 0x7Fu64
+        let rest = v >> 7u64
+        if rest == 0u64 {
+            w.buf.push_byte(low.to_u8())
+            break
+        }
+        w.buf.push_byte((low | 0x80u64).to_u8())
+        continue(rest)
+    }
+}
+
+/// Signed varint (zig-zag), used for some entity fields.
+pub fn Writer.varint_signed(mut w: Writer, value: i64) {
+    let zz = if value < 0i64 {
+        ((value * -1i64) * 2i64 - 1i64).to_u64()
+    } else {
+        (value * 2i64).to_u64()
+    }
+    w.varint(zz)
+}
+
+pub fn Writer.u8(mut w: Writer, v: u8) {
+    w.buf.push_byte(v)
+}
+
+pub fn Writer.i8(mut w: Writer, v: i8) {
+    w.buf.push_byte(v.to_u8())
+}
+
+pub fn Writer.bool(mut w: Writer, v: bool) {
+    w.buf.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+pub fn Writer.u16(mut w: Writer, v: u16) {
+    w.buf.push_u16_be(v)
+}
+
+pub fn Writer.i16(mut w: Writer, v: i16) {
+    w.buf.push_u16_be(v.to_u16())
+}
+
+pub fn Writer.i32(mut w: Writer, v: i32) {
+    w.buf.push_u32_be(v.to_u32())
+}
+
+pub fn Writer.i64(mut w: Writer, v: i64) {
+    w.buf.push_u64_be(v.to_u64())
+}
+
+pub fn Writer.f32(mut w: Writer, v: f32) {
+    w.buf.push_u32_be(v.to_bits())
+}
+
+pub fn Writer.f64(mut w: Writer, v: f64) {
+    w.buf.push_u64_be(v.to_bits())
+}
+
+pub fn Writer.bytes(mut w: Writer, b: [u8]) {
+    w.buf.push_bytes(b)
+}
+
+/// Length-prefixed UTF-8 string (varint byte length, then the bytes).
+pub fn Writer.str(mut w: Writer, s: str) {
+    w.varint(s.len())
+    w.buf.push_str(s)
+}
+
+/// A payload with no length prefix of its own: varint length then bytes.
+pub fn Writer.byte_array(mut w: Writer, b: [u8]) {
+    w.varint(b.len())
+    w.buf.push_bytes(b)
+}
+
+pub fn Writer.uuid(mut w: Writer, hi: u64, lo: u64) {
+    w.buf.push_u64_be(hi)
+    w.buf.push_u64_be(lo)
+}
+
+/// Frames `payload` as a packet: varint length, then the payload bytes.
+/// `payload` already starts with the packet id varint.
+pub fn frame(payload: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 5u64)
+    let len = std.bytes.Bytes.new()
+    varint_into(mut len, payload.len())
+    out.push_bytes(len.view_of())
+    out.push_bytes(payload)
+    out
+}
+
+fn varint_into(mut b: std.bytes.Bytes, value: u64) {
+    loop (v: u64 = value) {
+        let low = v & 0x7Fu64
+        let rest = v >> 7u64
+        if rest == 0u64 {
+            b.push_byte(low.to_u8())
+            break
+        }
+        b.push_byte((low | 0x80u64).to_u8())
+        continue(rest)
+    }
+}
+
+/// Reads fields out of a received packet body.
+pub struct Reader {
+    data: Vec<u8>,
+    pos: u64 = 0u64,
+}
+
+pub fn Reader.new(move data: Vec<u8>) -> Reader {
+    Reader { data, pos: 0u64 }
+}
+
+pub fn Reader.pos(r: Reader) -> u64 {
+    r.pos
+}
+
+pub fn Reader.remaining(r: Reader) -> u64 {
+    if r.pos >= r.data.len() { 0u64 } else { r.data.len() - r.pos }
+}
+
+pub fn Reader.at_end(r: Reader) -> bool {
+    r.pos >= r.data.len()
+}
+
+/// Decodes an unsigned varint. Returns 0 and leaves the cursor alone if the
+/// input is truncated; callers check `at_end` when it matters.
+pub fn Reader.varint(mut r: Reader) -> u64 {
+    loop (acc: u64 = 0u64, shift: u64 = 0u64) {
+        if r.pos >= r.data.len() { break acc }
+        let b = r.data[r.pos]
+        r.pos += 1u64
+        let next = acc | ((b & 0x7Fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 { break next }
+        let next_shift = shift + 7u64
+        if next_shift >= 35u64 { break next }
+        continue(next, next_shift)
+    }
+}
+
+pub fn Reader.i32(mut r: Reader) -> i32 {
+    if r.pos + 4u64 > r.data.len() { return 0i32 }
+    let a = r.data[r.pos].to_u64()
+    let b = r.data[r.pos + 1u64].to_u64()
+    let c = r.data[r.pos + 2u64].to_u64()
+    let d = r.data[r.pos + 3u64].to_u64()
+    r.pos += 4u64
+    ((a << 24u64) | (b << 16u64) | (c << 8u64) | d).to_u32().to_i32()
+}
+
+pub fn Reader.i64(mut r: Reader) -> i64 {
+    if r.pos + 8u64 > r.data.len() { return 0i64 }
+    let acc: u64 = 0u64
+    for i in 0..8u64 {
+        acc = (acc << 8u64) | r.data[r.pos + i].to_u64()
+    }
+    r.pos += 8u64
+    acc.to_i64()
+}
+
+pub fn Reader.u16(mut r: Reader) -> u16 {
+    if r.pos + 2u64 > r.data.len() { return 0u16 }
+    let a = r.data[r.pos].to_u64()
+    let b = r.data[r.pos + 1u64].to_u64()
+    r.pos += 2u64
+    ((a << 8u64) | b).to_u16()
+}
+
+pub fn Reader.u8(mut r: Reader) -> u8 {
+    if r.pos >= r.data.len() { return 0u8 }
+    let b = r.data[r.pos]
+    r.pos += 1u64
+    b
+}
+
+/// The raw byte at `i`, for callers that need to read past the cursor.
+pub fn Reader.byte_at(r: Reader, i: u64) -> u8 {
+    if i >= r.data.len() { return 0u8 }
+    r.data[i]
+}
+
+pub fn Reader.f32(mut r: Reader) -> f32 {
+    std.f32.from_bits(r.i32().to_u32())
+}
+
+pub fn Reader.f64(mut r: Reader) -> f64 {
+    std.f64.from_bits(r.i64().to_u64())
+}
+
+pub fn Reader.bool(mut r: Reader) -> bool {
+    r.u8() != 0u8
+}
+
+pub fn Reader.skip(mut r: Reader, n: u64) {
+    r.pos += n
+    if r.pos > r.data.len() { r.pos = r.data.len() }
+}
+
+/// Length-prefixed UTF-8 string. Returns "" when truncated or invalid UTF-8.
+pub fn Reader.str(mut r: Reader) -> str {
+    let n = r.varint()
+    if r.pos + n > r.data.len() { return "" }
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(r.data[r.pos..r.pos + n])
+    r.pos += n
+    out.to_str() ?? ""
+}
+
+pub fn Reader.bytes(mut r: Reader, n: u64) -> Vec<u8> {
+    let take = if r.pos + n > r.data.len() { r.data.len() - r.pos } else { n }
+    let out = Vec.with_capacity(take)
+    for i in 0..take {
+        out.push(r.data[r.pos + i])
+    }
+    r.pos += take
+    out
+}
+
+/// Strips the length prefix from a framed packet and returns its payload.
+/// Returns .None when the buffer does not hold a whole packet yet, and the
+/// number of bytes consumed in `.Some((payload, consumed))`.
+pub fn unframe(buf: [u8]) -> Option<(Vec<u8>, u64)> {
+    let head: Option<(u64, u64)> = loop (acc: u64 = 0u64, shift: u64 = 0u64, at: u64 = 0u64) {
+        if at >= buf.len() { break .None }
+        let b = buf[at]
+        let next_at = at + 1u64
+        let next = acc | ((b & 0x7Fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 { break .Some((next, next_at)) }
+        let next_shift = shift + 7u64
+        if next_shift >= 35u64 { break .None }
+        continue(next, next_shift, next_at)
+    }
+    let .Some((len, at)) = head else { return .None }
+    if at + len > buf.len() { return .None }
+    let payload = Vec.with_capacity(len)
+    for i in 0..len {
+        payload.push(buf[at + i])
+    }
+    .Some((payload, at + len))
+}
+
+test "varint round trips small and large values" {
+    let w = Writer.new()
+    w.varint(0u64)
+    w.varint(127u64)
+    w.varint(128u64)
+    w.varint(255u64)
+    w.varint(2147483647u64)
+    let r = Reader.new(w.view().to_vec())
+    assert r.varint() == 0u64
+    assert r.varint() == 127u64
+    assert r.varint() == 128u64
+    assert r.varint() == 255u64
+    assert r.varint() == 2147483647u64
+    assert r.at_end()
+}
+
+test "strings and framing round trip" {
+    let w = Writer.new()
+    w.varint(0x00u64)
+    w.str("Bloodcraft")
+    let framed = frame(w.view())
+    let got = unframe(framed.view_of())
+    assert got is .Some(_)
+    let .Some(pair) = got else { return }
+    assert pair.1 == framed.len()
+    let r = Reader.new(pair.0)
+    assert r.varint() == 0u64
+    assert r.str() == "Bloodcraft"
+}
+
+test "unframe waits for the whole packet" {
+    let w = Writer.new()
+    w.varint(0x00u64)
+    w.str("hello world")
+    let framed = frame(w.view())
+    let partial = framed.view_of()[0..4u64]
+    assert unframe(partial) is .None
+}

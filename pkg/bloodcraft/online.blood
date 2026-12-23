@@ -1,0 +1,325 @@
+namespace bloodcraft.online
+
+// Online-mode authentication: RSA key handling (through the system openssl
+// command), the Minecraft server hash, AES-128 CFB8 stream encryption and the
+// Mojang session-server check (through curl). Offline mode never calls these.
+
+const SBOX: [u8; 256] = [
+    0x63u8,0x7cu8,0x77u8,0x7bu8,0xf2u8,0x6bu8,0x6fu8,0xc5u8,0x30u8,0x01u8,0x67u8,0x2bu8,0xfeu8,0xd7u8,0xabu8,0x76u8,
+    0xcau8,0x82u8,0xc9u8,0x7du8,0xfau8,0x59u8,0x47u8,0xf0u8,0xadu8,0xd4u8,0xa2u8,0xafu8,0x9cu8,0xa4u8,0x72u8,0xc0u8,
+    0xb7u8,0xfdu8,0x93u8,0x26u8,0x36u8,0x3fu8,0xf7u8,0xccu8,0x34u8,0xa5u8,0xe5u8,0xf1u8,0x71u8,0xd8u8,0x31u8,0x15u8,
+    0x04u8,0xc7u8,0x23u8,0xc3u8,0x18u8,0x96u8,0x05u8,0x9au8,0x07u8,0x12u8,0x80u8,0xe2u8,0xebu8,0x27u8,0xb2u8,0x75u8,
+    0x09u8,0x83u8,0x2cu8,0x1au8,0x1bu8,0x6eu8,0x5au8,0xa0u8,0x52u8,0x3bu8,0xd6u8,0xb3u8,0x29u8,0xe3u8,0x2fu8,0x84u8,
+    0x53u8,0xd1u8,0x00u8,0xedu8,0x20u8,0xfcu8,0xb1u8,0x5bu8,0x6au8,0xcbu8,0xbeu8,0x39u8,0x4au8,0x4cu8,0x58u8,0xcfu8,
+    0xd0u8,0xefu8,0xaau8,0xfbu8,0x43u8,0x4du8,0x33u8,0x85u8,0x45u8,0xf9u8,0x02u8,0x7fu8,0x50u8,0x3cu8,0x9fu8,0xa8u8,
+    0x51u8,0xa3u8,0x40u8,0x8fu8,0x92u8,0x9du8,0x38u8,0xf5u8,0xbcu8,0xb6u8,0xdau8,0x21u8,0x10u8,0xffu8,0xf3u8,0xd2u8,
+    0xcdu8,0x0cu8,0x13u8,0xecu8,0x5fu8,0x97u8,0x44u8,0x17u8,0xc4u8,0xa7u8,0x7eu8,0x3du8,0x64u8,0x5du8,0x19u8,0x73u8,
+    0x60u8,0x81u8,0x4fu8,0xdcu8,0x22u8,0x2au8,0x90u8,0x88u8,0x46u8,0xeeu8,0xb8u8,0x14u8,0xdeu8,0x5eu8,0x0bu8,0xdbu8,
+    0xe0u8,0x32u8,0x3au8,0x0au8,0x49u8,0x06u8,0x24u8,0x5cu8,0xc2u8,0xd3u8,0xacu8,0x62u8,0x91u8,0x95u8,0xe4u8,0x79u8,
+    0xe7u8,0xc8u8,0x37u8,0x6du8,0x8du8,0xd5u8,0x4eu8,0xa9u8,0x6cu8,0x56u8,0xf4u8,0xeau8,0x65u8,0x7au8,0xaeu8,0x08u8,
+    0xbau8,0x78u8,0x25u8,0x2eu8,0x1cu8,0xa6u8,0xb4u8,0xc6u8,0xe8u8,0xddu8,0x74u8,0x1fu8,0x4bu8,0xbdu8,0x8bu8,0x8au8,
+    0x70u8,0x3eu8,0xb5u8,0x66u8,0x48u8,0x03u8,0xf6u8,0x0eu8,0x61u8,0x35u8,0x57u8,0xb9u8,0x86u8,0xc1u8,0x1du8,0x9eu8,
+    0xe1u8,0xf8u8,0x98u8,0x11u8,0x69u8,0xd9u8,0x8eu8,0x94u8,0x9bu8,0x1eu8,0x87u8,0xe9u8,0xceu8,0x55u8,0x28u8,0xdfu8,
+    0x8cu8,0xa1u8,0x89u8,0x0du8,0xbfu8,0xe6u8,0x42u8,0x68u8,0x41u8,0x99u8,0x2du8,0x0fu8,0xb0u8,0x54u8,0xbbu8,0x16u8,
+]
+
+const RCON: [u8; 10] = [0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x10u8, 0x20u8, 0x40u8, 0x80u8, 0x1bu8, 0x36u8]
+
+fn xtime(x: u8) -> u8 {
+    let a = (x << 1u8)
+    if (x & 0x80u8) != 0u8 { a ^ 0x1bu8 } else { a }
+}
+
+fn mul(x: u8, y: u8) -> u8 {
+    let res = 0u8
+    let a = x
+    let b = y
+    for _ in 0..8u64 {
+        if (b & 1u8) != 0u8 { res = res ^ a }
+        a = xtime(a)
+        b = b >> 1u8
+    }
+    res
+}
+
+/// Expands a 16-byte AES-128 key into 11 round keys (176 bytes).
+pub fn aes128_expand(key: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity(176u64)
+    for i in 0..16u64 { out.push(key[i]) }
+    for r in 0..10u64 {
+        let i = r * 16u64
+        let rcon = bloodcraft.online.RCON[r]
+        // RotWord + SubWord of the last word.
+        let t0 = bloodcraft.online.SBOX[out[i + 13u64].to_u64()] ^ rcon
+        let t1 = bloodcraft.online.SBOX[out[i + 14u64].to_u64()]
+        let t2 = bloodcraft.online.SBOX[out[i + 15u64].to_u64()]
+        let t3 = bloodcraft.online.SBOX[out[i + 12u64].to_u64()]
+        let w0 = out[i] ^ t0
+        let w1 = out[i + 1u64] ^ t1
+        let w2 = out[i + 2u64] ^ t2
+        let w3 = out[i + 3u64] ^ t3
+        out.push(w0)
+        out.push(w1)
+        out.push(w2)
+        out.push(w3)
+        for j in 4u64..16u64 {
+            let prev = out[i + 16u64 + j - 4u64]
+            out.push(out[i + j] ^ prev)
+        }
+    }
+    out
+}
+
+/// Encrypts one 16-byte block with AES-128.
+pub fn aes128_encrypt_block(input: [u8; 16], round_keys: [u8]) -> [u8; 16] {
+    let s: [u8; 16] = input
+    for i in 0..16u64 { s[i] = input[i] ^ round_keys[i] }
+    for round in 0..10u64 {
+        // SubBytes + ShiftRows
+        let t: [u8; 16] = s
+        s[0u64] = bloodcraft.online.SBOX[t[0u64].to_u64()]
+        s[1u64] = bloodcraft.online.SBOX[t[5u64].to_u64()]
+        s[2u64] = bloodcraft.online.SBOX[t[10u64].to_u64()]
+        s[3u64] = bloodcraft.online.SBOX[t[15u64].to_u64()]
+        s[4u64] = bloodcraft.online.SBOX[t[4u64].to_u64()]
+        s[5u64] = bloodcraft.online.SBOX[t[9u64].to_u64()]
+        s[6u64] = bloodcraft.online.SBOX[t[14u64].to_u64()]
+        s[7u64] = bloodcraft.online.SBOX[t[3u64].to_u64()]
+        s[8u64] = bloodcraft.online.SBOX[t[8u64].to_u64()]
+        s[9u64] = bloodcraft.online.SBOX[t[13u64].to_u64()]
+        s[10u64] = bloodcraft.online.SBOX[t[2u64].to_u64()]
+        s[11u64] = bloodcraft.online.SBOX[t[7u64].to_u64()]
+        s[12u64] = bloodcraft.online.SBOX[t[12u64].to_u64()]
+        s[13u64] = bloodcraft.online.SBOX[t[1u64].to_u64()]
+        s[14u64] = bloodcraft.online.SBOX[t[6u64].to_u64()]
+        s[15u64] = bloodcraft.online.SBOX[t[11u64].to_u64()]
+        if round < 9u64 {
+            // MixColumns
+            for c in 0..4u64 {
+                let i = c * 4u64
+                let a0 = s[i]
+                let a1 = s[i + 1u64]
+                let a2 = s[i + 2u64]
+                let a3 = s[i + 3u64]
+                s[i] = bloodcraft.online.mul(a0, 2u8) ^ bloodcraft.online.mul(a1, 3u8) ^ a2 ^ a3
+                s[i + 1u64] = a0 ^ bloodcraft.online.mul(a1, 2u8) ^ bloodcraft.online.mul(a2, 3u8) ^ a3
+                s[i + 2u64] = a0 ^ a1 ^ bloodcraft.online.mul(a2, 2u8) ^ bloodcraft.online.mul(a3, 3u8)
+                s[i + 3u64] = bloodcraft.online.mul(a0, 3u8) ^ a1 ^ a2 ^ bloodcraft.online.mul(a3, 2u8)
+            }
+        }
+        let base = (round + 1u64) * 16u64
+        for i in 0..16u64 { s[i] = s[i] ^ round_keys[base + i] }
+    }
+    s
+}
+
+pub fn cfb8_encrypt(data: [u8], round_keys: [u8], mut shift: Vec<u8>) -> Vec<u8> {
+    let out = Vec.with_capacity(data.len())
+    for i in 0..data.len() {
+        let block = [shift[0], shift[1], shift[2], shift[3], shift[4], shift[5], shift[6], shift[7], shift[8], shift[9], shift[10], shift[11], shift[12], shift[13], shift[14], shift[15]]
+        let enc = bloodcraft.online.aes128_encrypt_block(block, round_keys)
+        let c = data[i] ^ enc[0]
+        out.push(c)
+        for j in 0..15u64 { shift[j] = shift[j + 1u64] }
+        shift[15] = c
+    }
+    out
+}
+
+pub fn cfb8_decrypt(data: [u8], round_keys: [u8], mut shift: Vec<u8>) -> Vec<u8> {
+    let out = Vec.with_capacity(data.len())
+    for i in 0..data.len() {
+        let block = [shift[0], shift[1], shift[2], shift[3], shift[4], shift[5], shift[6], shift[7], shift[8], shift[9], shift[10], shift[11], shift[12], shift[13], shift[14], shift[15]]
+        let enc = bloodcraft.online.aes128_encrypt_block(block, round_keys)
+        let p = data[i] ^ enc[0]
+        out.push(p)
+        for j in 0..15u64 { shift[j] = shift[j + 1u64] }
+        shift[15] = data[i]
+    }
+    out
+}
+
+/// The Minecraft server hash: two's complement big integer of SHA1(serverId,
+/// shared secret, public key), as 20 bytes.
+pub fn server_hash(server_id: str, secret: [u8], pubkey: [u8]) -> [u8; 20] {
+    let data = std.bytes.Bytes.with_capacity(server_id.len() + secret.len() + pubkey.len())
+    data.push_str(server_id)
+    data.push_bytes(secret)
+    data.push_bytes(pubkey)
+    let digest = std.crypto.sha1(data.view_of())
+    let neg = (digest[0] & 0x80u8) != 0u8
+    if !neg { return digest }
+    // Two's complement negation of the 20-byte digest.
+    let out: [u8; 20] = digest
+    let carry = 1u8
+    let i = 20u64
+    loop {
+        i -= 1u64
+        let v = (out[i] ^ 0xffu8) + carry
+        out[i] = v & 0xffu8
+        let next_carry = v >> 8u8
+        if i == 0u64 || next_carry == 0u8 {
+            if i > 0u64 {
+                for k in 0..i { out[k] = out[k] ^ 0xffu8 }
+            }
+            break
+        }
+        continue
+    }
+    out
+}
+
+pub fn hash_hex(server_id: str, secret: [u8], pubkey: [u8]) -> str {
+    let h = bloodcraft.online.server_hash(server_id, secret, pubkey)
+    let out = std.bytes.Bytes.with_capacity(40u64)
+    for i in 0..20u64 {
+        let b = h[i]
+        let hi = b >> 4u8
+        let lo = b & 0x0fu8
+        out.push_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+        out.push_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+    }
+    out.to_str() ?? ""
+}
+
+pub fn enabled() -> bool needs { std.sys.Env } {
+    let v = std.sys.Env.var("BLOODCRAFT_ONLINE_MODE") ?? "0"
+    v == "1" || v == "true" || v == "on"
+}
+
+fn run_tool(program: str, args: Vec<str>) -> Option<Vec<u8>> needs { std.sys.Process } {
+    let cmd = std.sys.Command { program: program.clone(), args: args.clone(), cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 30000000000u64 }
+    let res = try {
+        std.sys.run_bytes(cmd, 262144u64)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some(res.stdout)
+}
+
+/// Loads or creates a 1024-bit RSA keypair under `dir`, returning the DER
+/// SubjectPublicKeyInfo the client expects.
+pub fn ensure_key(dir: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } {
+    let priv_path = std.path.join(dir, "online_private.pem")
+    let pub_path = std.path.join(dir, "online_public.der")
+    let pub_exists = try { std.sys.Fs.exists(pub_path)? } catch { std.sys.IoError { .. } => false }
+    if !pub_exists {
+        let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => () };
+        let gen = Vec.new()
+        gen.push("genpkey")
+        gen.push("-algorithm")
+        gen.push("RSA")
+        gen.push("-pkeyopt")
+        gen.push("rsa_keygen_bits:1024")
+        gen.push("-out")
+        gen.push(priv_path.clone())
+        let _ = bloodcraft.online.run_tool("openssl", gen);
+        let pubargs = Vec.new()
+        pubargs.push("pkey")
+        pubargs.push("-in")
+        pubargs.push(priv_path)
+        pubargs.push("-pubout")
+        pubargs.push("-outform")
+        pubargs.push("DER")
+        pubargs.push("-out")
+        pubargs.push(pub_path.clone())
+        let _ = bloodcraft.online.run_tool("openssl", pubargs);
+    }
+    let der = try { std.sys.Fs.read(pub_path)? } catch { std.sys.IoError { .. } => Vec.new() }
+    der
+}
+
+/// Decrypts one RSA block with the private key for `dir`.
+pub fn rsa_decrypt(dir: str, data: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process } {
+    let tmp = std.path.join(dir, "rsa_in.bin")
+    let _ = try { std.sys.Fs.write(tmp.clone(), data.to_vec())? } catch { std.sys.IoError { .. } => () };
+    let args = Vec.new()
+    args.push("pkeyutl")
+    args.push("-decrypt")
+    args.push("-inkey")
+    args.push(std.path.join(dir, "online_private.pem"))
+    args.push("-in")
+    args.push(tmp)
+    bloodcraft.online.run_tool("openssl", args)
+}
+
+/// Asks Mojang's session server whether `username` completed login with this
+/// server hash. Returns the account UUID halves when verified.
+pub fn has_joined(username: str, hash: str, ip: str) -> Option<(u64, u64)> needs { std.sys.Process } {
+    let url = if ip.is_empty() {
+        "https://sessionserver.mojang.com/session/minecraft/hasJoined?username=$username&serverId=$hash"
+    } else {
+        "https://sessionserver.mojang.com/session/minecraft/hasJoined?username=$username&serverId=$hash&ip=$ip"
+    }
+    let args = Vec.new()
+    args.push("-s")
+    args.push("--max-time")
+    args.push("10")
+    args.push(url)
+    let body = bloodcraft.online.run_tool("curl", args)
+    let .Some(raw) = body else { return .None }
+    let s = try { std.text.from_utf8(raw)? } catch { std.Malformed { .. } => return .None }
+    let key = "\"id\":\""
+    let at = try { s.find(key)? } catch { std.NotFound { .. } => return .None }
+    let start = at + key.len()
+    if start + 32u64 > s.len() { return .None }
+    let hex = s[start..start + 32u64]
+    let hi = bloodcraft.online.parse_hex_u64(hex[0u64..16u64])
+    let lo = bloodcraft.online.parse_hex_u64(hex[16u64..32u64])
+    .Some((hi, lo))
+}
+
+fn parse_hex_u64(s: str) -> u64 {
+    let acc = 0u64
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let d: u64 = if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u64() }
+            else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_u64() }
+            else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_u64() }
+            else { 0u64 }
+        acc = (acc << 4u64) | d
+    }
+    acc
+}
+
+/// A deterministic verify token from the connection's entity id.
+pub fn verify_token(seed: i32) -> [u8; 4] {
+    let u = seed.to_u64() * 0x9E3779B9u64 + 0x12345678u64
+    [(u & 0xffu64).to_u8(), ((u >> 8u64) & 0xffu64).to_u8(), ((u >> 16u64) & 0xffu64).to_u8(), ((u >> 24u64) & 0xffu64).to_u8()]
+}
+
+test "AES-128 matches the FIPS-197 test vector" {
+    let key: [u8; 16] = [0x00u8,0x01u8,0x02u8,0x03u8,0x04u8,0x05u8,0x06u8,0x07u8,0x08u8,0x09u8,0x0au8,0x0bu8,0x0cu8,0x0du8,0x0eu8,0x0fu8]
+    let pt: [u8; 16] = [0x00u8,0x11u8,0x22u8,0x33u8,0x44u8,0x55u8,0x66u8,0x77u8,0x88u8,0x99u8,0xaau8,0xbbu8,0xccu8,0xddu8,0xeeu8,0xffu8]
+    let rk = bloodcraft.online.aes128_expand(key)
+    let ct = bloodcraft.online.aes128_encrypt_block(pt, rk.view_of())
+    assert ct[0] == 0x69u8
+    assert ct[1] == 0xc4u8
+    assert ct[2] == 0xe0u8
+    assert ct[3] == 0xd8u8
+    assert ct[15] == 0x5au8
+}
+
+test "CFB8 round trips" {
+    let key = std.bytes.of_str("0123456789abcdef")
+    let rk = bloodcraft.online.aes128_expand(key.view_of())
+    let iv = std.bytes.of_str("abcdef0123456789")
+    let shift = Vec.with_capacity(16u64)
+    for i in 0..16u64 { shift.push(iv[i]) }
+    let msg = std.bytes.of_str("hello minecraft world")
+    let enc = bloodcraft.online.cfb8_encrypt(msg.view_of(), rk.view_of(), mut shift)
+    let shift2 = Vec.with_capacity(16u64)
+    for i in 0..16u64 { shift2.push(iv[i]) }
+    let dec = bloodcraft.online.cfb8_decrypt(enc.view_of(), rk.view_of(), mut shift2)
+    let text = try { std.text.from_utf8(dec)? } catch { std.Malformed { .. } => "" }
+    assert text == "hello minecraft world"
+}
+
+test "the server hash is deterministic" {
+    let secret = [1u8, 2u8, 3u8]
+    let key = [4u8, 5u8, 6u8]
+    let a = bloodcraft.online.hash_hex("", secret, key)
+    let b = bloodcraft.online.hash_hex("", secret, key)
+    assert a == b
+    assert a.len() == 40u64
+}

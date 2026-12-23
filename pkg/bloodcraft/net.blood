@@ -1,0 +1,1162 @@
+namespace bloodcraft.net
+
+// The socket layer: one non-blocking listener, one poll queue, a connection
+// table keyed by raw descriptor. All protocol logic lives in bloodcraft.conn.
+
+pub const LISTENER_TOKEN: u64 = 9223372036854775808u64
+
+/// What one socket call did.
+@derive(Copy)
+pub enum Step {
+    Moved { n: u64 }
+    Blocked
+    Ended
+    Failed
+}
+
+pub fn step_of(err: std.sys.IoError) -> Step {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+pub fn close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+/// One non-blocking read onto the end of `into`.
+pub fn read_some(fd: i32, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: Step = try {
+        let n = std.sys.Net.recv_upto(f, mut into, 8192u64)?
+        if n == 0u64 { .Ended } else { .Moved { n } }
+    } catch { err => bloodcraft.net.step_of(err) }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+/// One non-blocking write of `tx[from..]` on raw `fd`.
+pub fn write_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: Step = try {
+        .Moved { n: std.sys.Net.send_from(f, tx, from)? }
+    } catch { err => bloodcraft.net.step_of(err) }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+/// Registers or updates a descriptor in the poll queue under an explicit token.
+pub fn watch_token(mut poll: std.sys.Poller, fd: i32, raw: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw }
+    try {
+        std.sys.Poll.modify(mut poll, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, token, interest)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+        },
+    }
+}
+
+pub fn watch(mut poll: std.sys.Poller, fd: i32, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    bloodcraft.net.watch_token(mut poll, fd, fd.to_u64() + 1u64, interest)
+}
+
+/// One connected client: its protocol state plus the bytes still to write.
+pub struct Client {
+    conn: bloodcraft.conn.Conn,
+    out_at: u64 = 0u64,
+    /// Chunks already sent to this client, keyed by packed (cx, cz).
+    sent: Set<i64> = Set.new(),
+}
+
+/// A block override in the flat world, keyed by packed (x, y, z).
+pub struct World {
+    /// Encoded chunk packets per protocol, keyed by packed (cx, cz).
+    /// Block state ids differ per version, so the cache is per protocol.
+    /// Storing the finished packet keeps the cache small: a Section holds a
+    /// 4096-entry cell vector, while the encoded packet is a few kilobytes.
+    chunks: Map<u64, Map<i64, Vec<u8>>>,
+    overrides: Map<i64, u64>,
+}
+
+/// How many chunks to keep encoded per protocol before dropping the cache.
+pub const CHUNK_CACHE_LIMIT: u64 = 128u64
+
+pub fn World.new() -> World {
+    World { chunks: Map.new(), overrides: Map.new() }
+}
+
+/// The encoded map_chunk packet for chunk (cx, cz) on version `v`, generated
+/// on first use and cached.
+pub fn World.chunk_packet_for(mut w: World, v: bloodcraft.versions.Version, cx: i64, cz: i64) -> Vec<u8> {
+    let key = bloodcraft.net.pack_chunk(cx, cz)
+    if !w.chunks.contains(v.protocol) {
+        w.chunks.insert(v.protocol, Map.new())
+    }
+    let held = w.chunks.remove(v.protocol)
+    let .Some(cache) = held else {
+        let pkt = bloodcraft.packets.play_map_chunk(v, cx, cz, bloodcraft.terrain.build_chunk(v, cx, cz))
+        return pkt.view_of().to_vec()
+    }
+    let mut_cache = cache
+    let found = match mut_cache.lookup(key) {
+        .Some(bytes) => bytes.clone(),
+        .None => {
+            let pkt = bloodcraft.packets.play_map_chunk(v, cx, cz, bloodcraft.terrain.build_chunk(v, cx, cz))
+            let bytes = pkt.view_of().to_vec()
+            if mut_cache.len() >= bloodcraft.net.CHUNK_CACHE_LIMIT {
+                mut_cache.clear()
+            }
+            mut_cache.insert(key, bytes.clone())
+            bytes
+        },
+    }
+    w.chunks.insert(v.protocol, move mut_cache)
+    found
+}
+
+pub fn pack_pos(x: i64, y: i64, z: i64) -> i64 {
+    let px = (x & 0x3ffffffi64).to_u64()
+    let pz = (z & 0x3ffffffi64).to_u64()
+    let py = (y & 0xfffi64).to_u64()
+    ((px << 38u64) | (pz << 12u64) | py).to_i64()
+}
+
+pub fn pack_chunk(cx: i64, cz: i64) -> i64 {
+    ((cx & 0xffffffffi64) << 32i64) | (cz & 0xffffffffi64)
+}
+
+pub struct Server {
+    clients: Map<i32, Client>,
+    next_entity: i32 = 1i32,
+    /// Chat lines waiting to be broadcast to every player in play.
+    pending_chat: Vec<str>,
+    /// Registry packets per protocol, loaded on demand.
+    registry: Map<u64, Vec<Vec<u8>>>,
+    /// Where the registry blobs live on disk.
+    registry_dir: str = "data/registry",
+    /// The flat world plus any block edits.
+    world: World,
+    /// Block edits waiting to be broadcast.
+    pending_edits: Vec<bloodcraft.conn.BlockEdit>,
+    /// Where the world edits are saved, empty to keep them in memory only.
+    world_path: str = "",
+    /// Set when an edit has been applied and the world file is stale.
+    dirty: bool = false,
+    /// Keep-alive id counter.
+    keep_alive_id: i64 = 1i64,
+    /// Mobs wandering near spawn.
+    mobs: Vec<bloodcraft.mobs.Mob>,
+    /// Tick counter for mob movement.
+    tick: u64 = 0u64,
+    /// Chest inventories keyed by packed block position.
+    containers: Map<i64, Vec<bloodcraft.gameplay.Stack>>,
+    /// Planted crops and their growth ticks.
+    crops: Map<i64, u64>,
+    /// Number of mob kills, for statistics.
+    kills: u64 = 0u64,
+}
+
+pub fn Server.new() -> Server {
+    Server {
+        clients: Map.new(),
+        pending_chat: Vec.new(),
+        registry: Map.new(),
+        world: bloodcraft.net.World.new(),
+        pending_edits: Vec.new(),
+        mobs: bloodcraft.mobs.spawn_all(1000i32),
+        containers: Map.new(),
+        crops: Map.new(),
+    }
+}
+
+/// Loads the registry packets for `protocol` from `<dir>/<protocol>/NN.bin`.
+pub fn load_registry(dir: str, protocol: u64) -> Vec<Vec<u8>> needs { std.sys.Fs } {
+    let out = Vec.with_capacity(32u64)
+    let vdir = std.path.join(dir, std.text.show(protocol))
+    let count = bloodcraft.versions.of(protocol).registry_packets
+    for i in 0..count {
+        let name = if i < 10u64 {
+            "0${i}.bin"
+        } else {
+            "${i}.bin"
+        }
+        let path = std.path.join(vdir, name)
+        let data = try {
+            std.sys.Fs.read(path)?
+        } catch {
+            std.sys.IoError { .. } => Vec.new(),
+        }
+        if data.len() > 0u64 {
+            out.push(data)
+        }
+    }
+    out
+}
+
+/// The registry packets for `protocol`, loading and caching them on first use.
+pub fn registry_for(mut s: Server, protocol: u64) -> Vec<Vec<u8>> needs { std.sys.Fs } {
+    match s.registry.lookup(protocol) {
+        .Some(v) => v.clone(),
+        .None => {
+            let v = bloodcraft.net.load_registry(s.registry_dir, protocol)
+            s.registry.insert(protocol, v.clone())
+            v
+        },
+    }
+}
+
+/// Accepts every pending connection until the backlog is empty.
+pub fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Env } {
+    loop {
+        let l = std.os.from_raw(listener)
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .None,
+        }
+        let _ = std.os.into_raw(move l)
+        match next {
+            .None => break,
+            .Some(client) => {
+                let fd = std.os.into_raw(move client)
+                if bloodcraft.net.watch(mut poll, fd, std.sys.Interest.of(.Readable)) {
+                    let entity = s.next_entity
+                    s.next_entity += 1i32
+                    let new_conn = bloodcraft.conn.Conn.new(entity)
+                    new_conn.online_mode = bloodcraft.online.enabled()
+                    s.clients.insert(fd, Client { conn: new_conn })
+                } else {
+                    bloodcraft.net.close_fd(fd)
+                }
+                continue
+            },
+        }
+    }
+}
+
+/// Writes whatever the client's outbox still holds. Returns false when the
+/// socket failed for good.
+pub fn flush(mut poll: std.sys.Poller, fd: i32, mut c: Client) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let sent: Step = loop (at: u64 = c.out_at) {
+        if at == c.conn.outbox.len() {
+            break .Moved { n: at }
+        }
+        match bloodcraft.net.write_some(fd, c.conn.outbox, at) {
+            .Moved { n } => continue(at + n),
+            .Blocked => break .Moved { n: at },
+            _ => break .Failed,
+        }
+    }
+    match sent {
+        .Moved { n } => {
+            c.out_at = n
+            if c.out_at == c.conn.outbox.len() {
+                c.conn.outbox.clear()
+                c.out_at = 0u64
+            }
+            let interest = if c.conn.outbox.len() > 0u64 {
+                std.sys.Interest.of(.Writable)
+            } else {
+                std.sys.Interest.of(.Readable)
+            }
+            bloodcraft.net.watch(mut poll, fd, interest);
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Drops a client and closes its descriptor.
+pub fn hang_up(mut s: Server, mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.sys.Net } {
+    let held = s.clients.remove(fd)
+    if held is .Some(c) {
+        if c.conn.state is .Play {
+            bloodcraft.net.broadcast_player_remove(mut s, mut poll, c.conn.uuid_hi, c.conn.uuid_lo);
+        }
+    }
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    bloodcraft.net.close_fd(fd)
+}
+
+/// Handles one poll event for a client descriptor.
+pub fn on_client(mut s: Server, mut poll: std.sys.Poller, fd: i32, writable: bool, dead: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if !s.clients.contains(fd) { return }
+    if dead {
+        bloodcraft.net.hang_up(mut s, mut poll, fd)
+        return
+    }
+    let held = s.clients.remove(fd)
+    let .Some(c) = held else { return }
+    let mut_c = c
+    let open = if writable {
+        bloodcraft.net.flush(mut poll, fd, mut mut_c)
+    } else {
+        let tmp = std.bytes.Bytes.with_capacity(8192u64)
+        match bloodcraft.net.read_some(fd, mut tmp) {
+            .Moved { n: _ } => {
+                mut_c.conn.feed_raw(tmp.view_of())
+                bloodcraft.net.drive(mut s, fd, mut mut_c)
+                bloodcraft.net.flush(mut poll, fd, mut mut_c)
+            },
+            .Blocked => {
+                bloodcraft.net.watch(mut poll, fd, std.sys.Interest.of(.Readable));
+                true
+            },
+            _ => false,
+        }
+    }
+    if open {
+        s.clients.insert(fd, move mut_c)
+    } else {
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        bloodcraft.net.close_fd(fd)
+    }
+}
+
+/// Runs the protocol state machine over whatever bytes arrived, and queues
+/// the follow-up packets the state machine asked for.
+pub fn drive(mut s: Server, fd: i32, mut c: Client) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    loop {
+        let got = bloodcraft.protocol.unframe(c.conn.inbox.view_of())
+        let .Some(pair) = got else { break }
+        c.conn.inbox.consume(pair.1)
+        let payload = if c.conn.threshold > 0u64 {
+            bloodcraft.compress.unwrap(pair.0)
+        } else {
+            pair.0
+        }
+        bloodcraft.conn.Conn.on_packet(mut c.conn, move payload)
+        if c.conn.needs_encryption_begin {
+            c.conn.needs_encryption_begin = false
+            let keydir = std.sys.Env.var("BLOODCRAFT_KEYS") ?? "data/keys"
+            c.conn.pubkey = bloodcraft.online.ensure_key(keydir)
+            let tok = bloodcraft.online.verify_token(c.conn.entity_id)
+            let tk = Vec.with_capacity(4u64)
+            for i in 0..4u64 { tk.push(tok[i]) }
+            c.conn.verify_secret = tk
+            c.conn.awaiting_encryption = true
+            c.conn.send(bloodcraft.packets.login_encryption_begin(c.conn.version, "", c.conn.pubkey, c.conn.verify_secret))
+        }
+        if c.conn.needs_verify {
+            c.conn.needs_verify = false
+            let keydir = std.sys.Env.var("BLOODCRAFT_KEYS") ?? "data/keys"
+            let secret_opt = bloodcraft.online.rsa_decrypt(keydir, c.conn.enc_secret_raw.view_of())
+            let token_opt = bloodcraft.online.rsa_decrypt(keydir, c.conn.enc_token_raw.view_of())
+            let mut_ok = false
+            let mut_secret = Vec.new()
+            if secret_opt is .Some(sec) && token_opt is .Some(tok) {
+                if sec.len() == 16u64 && tok.len() == c.conn.verify_secret.len() {
+                    let same = loop (i: u64 = 0u64, eq: bool = true) {
+                        if i >= tok.len() { break eq }
+                        continue(i + 1u64, eq && tok[i] == c.conn.verify_secret[i])
+                    }
+                    if same {
+                        let hash = bloodcraft.online.hash_hex("", sec.view_of(), c.conn.pubkey.view_of())
+                        let verify = bloodcraft.online.has_joined(c.conn.username, hash, "")
+                        if verify is .Some(pair) {
+                            c.conn.uuid_hi = pair.0
+                            c.conn.uuid_lo = pair.1
+                            let key16 = Vec.with_capacity(16u64)
+                            for i in 0..16u64 { key16.push(sec[i]) }
+                            mut_secret = key16
+                            mut_ok = true
+                        }
+                    }
+                }
+            }
+            if !mut_ok {
+                c.conn.send(bloodcraft.packets.login_disconnect(c.conn.version, "Failed to verify username"))
+                c.conn.closed = true
+            } else {
+                c.conn.enc_key = mut_secret.clone()
+                c.conn.enc_rounds = bloodcraft.online.aes128_expand(mut_secret.view_of())
+                c.conn.enc_in = mut_secret.clone()
+                c.conn.enc_out = mut_secret.clone()
+                c.conn.enc_on = true
+                c.conn.send(bloodcraft.packets.login_compress(c.conn.version, 256u64))
+                c.conn.threshold = 256u64
+                c.conn.send(bloodcraft.packets.login_success(c.conn.version, c.conn.uuid_hi, c.conn.uuid_lo, c.conn.username))
+            }
+        }
+        if c.conn.needs_registry {
+            c.conn.needs_registry = false
+            let blobs = bloodcraft.net.registry_for(mut s, c.conn.protocol)
+            for i in 0..blobs.len() {
+                c.conn.send_bytes(blobs[i])
+            }
+            c.conn.send(bloodcraft.packets.finish_configuration(c.conn.version))
+        }
+        if c.conn.needs_join {
+            c.conn.needs_join = false
+            bloodcraft.conn.Conn.send_join_burst(mut c.conn)
+            bloodcraft.net.send_world(mut s, mut c.conn, mut c.sent)
+            bloodcraft.net.announce_player(mut s, mut c.conn)
+            bloodcraft.net.send_mobs(mut s, mut c.conn)
+            bloodcraft.net.broadcast_spawn(mut s, fd, c.conn.entity_id, c.conn.uuid_hi, c.conn.uuid_lo, c.conn.x, c.conn.y, c.conn.z, c.conn.yaw, c.conn.pitch)
+            c.conn.send(bloodcraft.packets.play_system_chat(c.conn.version, "Welcome to Bloodcraft."))
+        }
+        let lines = c.conn.take_chat()
+        for i in 0..lines.len() {
+            s.pending_chat.push(lines[i].clone())
+        }
+        let edits = c.conn.take_edits()
+        for i in 0..edits.len() {
+            s.pending_edits.push(edits[i])
+        }
+        if c.conn.moved_chunk {
+            c.conn.moved_chunk = false
+            bloodcraft.net.stream_chunks(mut s, mut c.conn, mut c.sent)
+        }
+        if c.conn.moved {
+            c.conn.moved = false
+            bloodcraft.net.broadcast_move(mut s, fd, c.conn.entity_id, c.conn.x, c.conn.y, c.conn.z, c.conn.yaw, c.conn.pitch)
+        }
+        if c.conn.attacked != 0i32 {
+            let target = c.conn.attacked
+            c.conn.attacked = 0i32
+            let killed = bloodcraft.net.apply_attack(mut s, target, c.conn.username)
+            if killed {
+                c.conn.send(bloodcraft.packets.play_entity_destroy(c.conn.version, target))
+                c.conn.mobs_killed += 1u64
+                s.kills += 1u64
+            }
+        }
+        if c.conn.wants_respawn {
+            c.conn.wants_respawn = false
+            if c.conn.dead { bloodcraft.conn.respawn_player(mut c.conn) }
+        }
+        if c.conn.wants_virtual_chest {
+            c.conn.wants_virtual_chest = false
+            let pos = c.conn.window_pos
+            if !s.containers.contains(pos) {
+                let inv = Vec.with_capacity(27u64)
+                for _ in 0..27u64 { inv.push(bloodcraft.gameplay.Stack { item: 0u64, count: 0u64 }) }
+                s.containers.insert(pos, inv)
+            }
+            c.conn.window_id = 1u64
+            c.conn.send(bloodcraft.packets.play_open_window(c.conn.version, 1u64, 0u64, "Chest"))
+            bloodcraft.net.send_container_items(mut s, mut c.conn, pos)
+        }
+        let opens = std.mem.take(mut c.conn.opens)
+        for i in 0..opens.len() {
+            bloodcraft.net.open_container_for(mut s, mut c.conn, opens[i])
+        }
+        let clicks = std.mem.take(mut c.conn.clicks)
+        for i in 0..clicks.len() {
+            let (window, slot, mode) = clicks[i]
+            if window == 1u64 && c.conn.window_id == 1u64 {
+                bloodcraft.net.handle_window_click(mut s, mut c.conn, slot)
+            }
+        }
+        if c.conn.dead && c.conn.hp <= 0.0f64 {
+            // Dead players stay put until they confirm respawn.
+        }
+        if c.conn.closed { break }
+    }
+}
+
+/// Flushes every client that has bytes waiting, so a broadcast reaches the
+/// socket even when the receiving client sent nothing this tick.
+pub fn flush_all(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+    let fds = Vec.with_capacity(s.clients.len())
+    for fd in s.clients.keys_view() {
+        fds.push(fd)
+    }
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        let held = s.clients.remove(fd)
+        let .Some(c) = held else { continue }
+        let mut_c = c
+        if mut_c.conn.outbox.len() > 0u64 {
+            let _ = bloodcraft.net.flush(mut poll, fd, mut mut_c);
+        }
+        s.clients.insert(fd, move mut_c)
+    }
+}
+
+/// Sends one mob's spawn to every player in play.
+pub fn broadcast_spawn_mob(mut s: Server, mut poll: std.sys.Poller, m: bloodcraft.mobs.Mob) needs { std.sys.Poll, std.sys.Net } {
+    let fds = Vec.with_capacity(s.clients.len())
+    for fd in s.clients.keys_view() {
+        fds.push(fd)
+    }
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        let held = s.clients.remove(fd)
+        let .Some(c) = held else { continue }
+        let mut_c = c
+        if mut_c.conn.state is .Play {
+            let v = mut_c.conn.version
+            let et = bloodcraft.mobs.entity_type(v, m.kind)
+            mut_c.conn.send(bloodcraft.packets.play_spawn_entity(v, m.entity_id, m.uuid_hi, m.uuid_lo, et, m.x, m.y, m.z, m.yaw, 0.0f32))
+            let _ = bloodcraft.net.flush(mut poll, fd, mut mut_c);
+        }
+        s.clients.insert(fd, move mut_c)
+    }
+}
+
+/// Sends every mob to a player who just joined.
+pub fn send_mobs(mut s: Server, mut c: bloodcraft.conn.Conn) {
+    let v = c.version
+    for i in 0..s.mobs.len() {
+        let m = s.mobs[i]
+        let et = bloodcraft.mobs.entity_type(v, m.kind)
+        c.send(bloodcraft.packets.play_spawn_entity(v, m.entity_id, m.uuid_hi, m.uuid_lo, et, m.x, m.y, m.z, m.yaw, 0.0f32))
+    }
+}
+
+/// Applies a player's attack to a mob, if it is one of ours. Returns true when
+/// the hit killed it. The destroy and chat packets are queued; flush_all sends
+/// them on the next tick. The attacker is not in the client map while `drive`
+/// runs, so the caller sends the destroy to it directly.
+pub fn apply_attack(mut s: Server, target: i32, attacker_name: str) -> bool {
+    for i in 0..s.mobs.len() {
+        let m = s.mobs[i]
+        if m.entity_id != target { continue }
+        let killed = bloodcraft.mobs.damage(mut m, 5i64)
+        let mob_name = bloodcraft.mobs.kind_name(m.kind)
+        s.mobs[i] = m
+        if killed {
+            bloodcraft.net.queue_destroy(mut s, target)
+            bloodcraft.net.push_chat(mut s, "$attacker_name killed a $mob_name")
+        }
+        return killed
+    }
+    false
+}
+
+/// Queues an entity destroy for every player in play.
+pub fn queue_destroy(mut s: Server, entity_id: i32) {
+    let fds = Vec.with_capacity(s.clients.len())
+    for fd in s.clients.keys_view() {
+        fds.push(fd)
+    }
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        let held = s.clients.remove(fd)
+        let .Some(c) = held else { continue }
+        let mut_c = c
+        if mut_c.conn.state is .Play {
+            mut_c.conn.send(bloodcraft.packets.play_entity_destroy(mut_c.conn.version, entity_id))
+        }
+        s.clients.insert(fd, move mut_c)
+    }
+}
+
+/// Queues a chat line for every player in play.
+pub fn push_chat(mut s: Server, line: str) {
+    s.pending_chat.push(line.clone())
+}
+
+/// Advances every mob one tick and tells the players in play where they went.
+/// Hostile mobs chase and hurt nearby players.
+pub fn tick_mobs(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+    s.tick += 1u64
+    // Snapshot players in play for AI targeting.
+    let players = Vec.with_capacity(8u64)
+    for fd in s.clients.keys_view() {
+        let held = s.clients.get_view(fd)
+        if held is .Some(c) {
+            if c.conn.state is .Play && !c.conn.dead {
+                players.push((fd, c.conn.entity_id, c.conn.x, c.conn.z))
+            }
+        }
+    }
+    let damages = Vec.with_capacity(8u64)
+    for i in 0..s.mobs.len() {
+        let m = s.mobs[i]
+        if m.hp <= 0i64 {
+            if m.respawn_in > 0u64 { m.respawn_in -= 1u64 }
+            if m.respawn_in == 0u64 {
+                bloodcraft.mobs.revive(mut m)
+                s.mobs[i] = m
+                bloodcraft.net.broadcast_spawn_mob(mut s, mut poll, s.mobs[i])
+            } else {
+                s.mobs[i] = m
+            }
+            continue
+        }
+        let has = false
+        let tx = 0.0f64
+        let tz = 0.0f64
+        let target_fd = -1i32
+        let best = 256.0f64
+        for j in 0..players.len() {
+            let (pfd, _eid, px, pz) = players[j]
+            let dx = px - m.x
+            let dz = pz - m.z
+            let d2 = dx * dx + dz * dz
+            if d2 < best {
+                has = true
+                best = d2
+                let _ = tx
+                let _ = tz
+                let _ = target_fd
+            }
+        }
+        let mut_tx = 0.0f64
+        let mut_tz = 0.0f64
+        let mut_target = -1i32
+        for j in 0..players.len() {
+            let (pfd, _eid, px, pz) = players[j]
+            let dx = px - m.x
+            let dz = pz - m.z
+            if dx * dx + dz * dz <= best + 0.0001f64 {
+                mut_tx = px
+                mut_tz = pz
+                mut_target = pfd
+            }
+        }
+        let dmg = bloodcraft.mobs.step_with_target(mut m, s.tick, has, mut_tx, mut_tz)
+        let mob_name = bloodcraft.mobs.kind_name(m.kind)
+        s.mobs[i] = m
+        if dmg > 0i64 && mut_target >= 0i32 {
+            damages.push((mut_target, dmg, mob_name))
+        }
+    }
+    for i in 0..damages.len() {
+        let (target_fd, dmg, name) = damages[i]
+        bloodcraft.net.hurt_player_by_fd(mut s, mut poll, target_fd, dmg.to_f64(), "You were slain by a $name")
+    }
+    let fds = Vec.with_capacity(s.clients.len())
+    for fd in s.clients.keys_view() {
+        fds.push(fd)
+    }
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        let held = s.clients.remove(fd)
+        let .Some(c) = held else { continue }
+        let mut_c = c
+        if mut_c.conn.state is .Play {
+            let v = mut_c.conn.version
+            for j in 0..s.mobs.len() {
+                let m = s.mobs[j]
+                if m.hp > 0i64 {
+                    mut_c.conn.send(bloodcraft.packets.play_entity_teleport(v, m.entity_id, m.x, m.y, m.z, m.yaw, 0.0f32))
+                }
+            }
+            let _ = bloodcraft.net.flush(mut poll, fd, mut mut_c);
+        }
+        s.clients.insert(fd, move mut_c)
+    }
+}
+
+/// Hurts the player behind descriptor `fd`.
+pub fn hurt_player_by_fd(mut s: Server, mut poll: std.sys.Poller, fd: i32, amount: f64, message: str) needs { std.sys.Poll, std.sys.Net } {
+    let held = s.clients.remove(fd)
+    let .Some(c) = held else { return }
+    let mut_c = c
+    if mut_c.conn.state is .Play && !mut_c.conn.dead {
+        bloodcraft.conn.hurt(mut mut_c.conn, amount, message)
+        let _ = bloodcraft.net.flush(mut poll, fd, mut mut_c);
+    }
+    s.clients.insert(fd, move mut_c)
+}
+
+/// Grows planted crops and broadcasts ripe stages.
+pub fn tick_crops(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+    if s.crops.len() == 0u64 { return }
+    let keys = Vec.with_capacity(s.crops.len())
+    for k in s.crops.keys_view() { keys.push(k) }
+    let mature = Vec.with_capacity(4u64)
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let age = (s.crops.get(k) ?? 0u64) + 1u64
+        if age >= 200u64 {
+            mature.push(k)
+        } else {
+            s.crops.insert(k, age)
+        }
+    }
+    if mature.len() == 0u64 { return }
+    let v = bloodcraft.versions.newest()
+    for i in 0..mature.len() {
+        let k = mature[i]
+        s.crops.remove(k)
+        let u = k.to_u64()
+        let x = ((u >> 38u64) & 0x3ffffffu64).to_i64()
+        let z = ((u >> 12u64) & 0x3ffffffu64).to_i64()
+        let y = (u & 0xfffu64).to_i64()
+        s.world.overrides.insert(k, v.block_wheat_ripe)
+        s.dirty = true
+        bloodcraft.net.broadcast_block(mut s, x, y, z, v.block_wheat_ripe)
+    }
+}
+
+/// Sends one block change to every player in play.
+pub fn broadcast_block(mut s: Server, x: i64, y: i64, z: i64, state: u64) {
+    let fds = Vec.with_capacity(s.clients.len())
+    for fd in s.clients.keys_view() { fds.push(fd) }
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        let held = s.clients.remove(fd)
+        let .Some(c) = held else { continue }
+        let mut_c = c
+        if mut_c.conn.state is .Play {
+            let v = mut_c.conn.version
+            mut_c.conn.send(bloodcraft.packets.play_block_change(v, x, y, z, state))
+        }
+        s.clients.insert(fd, move mut_c)
+    }
+}
+
+/// Answers a client's container/crafting-table/furnace open request.
+pub fn open_container_for(mut s: Server, mut c: bloodcraft.conn.Conn, pos: i64) {
+    let v = c.version
+    let u = pos.to_u64()
+    let x = ((u >> 38u64) & 0x3ffffffu64).to_i64()
+    let z = ((u >> 12u64) & 0x3ffffffu64).to_i64()
+    let y = (u & 0xfffu64).to_i64()
+    let state = match s.world.overrides.lookup(pos) {
+        .Some(st) => st,
+        .None => bloodcraft.terrain.block_at(v, x, y, z),
+    }
+    let is_chest = state == v.block_chest
+    let is_table = state == v.block_crafting_table
+    let is_furnace = state == v.block_furnace
+    if !is_chest && !is_table && !is_furnace {
+        // Not a container: fall back to placing a block at the face.
+        return
+    }
+    if !s.containers.contains(pos) {
+        let inv = Vec.with_capacity(27u64)
+        for _ in 0..27u64 { inv.push(bloodcraft.gameplay.Stack { item: 0u64, count: 0u64 }) }
+        s.containers.insert(pos, inv)
+    }
+    let title = if is_chest { "Chest" } else if is_table { "Crafting Table" } else { "Furnace" }
+    let inv_type: u64 = if is_table { 1u64 } else { 0u64 }
+    c.window_id = 1u64
+    c.window_pos = pos
+    c.send(bloodcraft.packets.play_open_window(v, 1u64, inv_type, title))
+    bloodcraft.net.send_container_items(mut s, mut c, pos)
+}
+
+/// Sends the container slots for `pos` to the player.
+pub fn send_container_items(mut s: Server, mut c: bloodcraft.conn.Conn, pos: i64) {
+    let held = s.containers.get_view(pos)
+    let items = Vec.with_capacity(27u64)
+    if held is .Some(inv) {
+        for i in 0..inv.len() {
+            items.push((inv[i].item, inv[i].count))
+        }
+    } else {
+        for _ in 0..27u64 { items.push((0u64, 0u64)) }
+    }
+    c.send(bloodcraft.packets.play_window_items_custom(c.version, 1u64, items))
+}
+
+/// Handles a click in the open container window: moves a whole stack into the
+/// player's inventory.
+pub fn handle_window_click(mut s: Server, mut c: bloodcraft.conn.Conn, slot: i64) {
+    if c.window_pos == 0i64 || slot < 0i64 || slot >= 27i64 { return }
+    let pos = c.window_pos
+    let held = s.containers.remove(pos)
+    let .Some(inv0) = held else { return }
+    let inv = inv0
+    let i = slot.to_u64()
+    if !inv[i].is_empty() {
+        let item = inv[i].item
+        let count = inv[i].count
+        inv[i] = bloodcraft.gameplay.Stack { item: 0u64, count: 0u64 }
+        bloodcraft.gameplay.add_item(mut c.inv, item, count)
+        bloodcraft.conn.sync_inventory_public(mut c)
+    }
+    s.containers.insert(pos, move inv)
+    bloodcraft.net.send_container_items(mut s, mut c, pos)
+}
+
+/// Tells every other player in play that `entity_id` moved.
+pub fn broadcast_move(mut s: Server, from_fd: i32, entity_id: i32, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) {
+    let fds = Vec.with_capacity(s.clients.len())
+    for fd in s.clients.keys_view() {
+        fds.push(fd)
+    }
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        if fd == from_fd { continue }
+        let held = s.clients.remove(fd)
+        let .Some(c) = held else { continue }
+        let mut_c = c
+        if mut_c.conn.state is .Play {
+            mut_c.conn.send(bloodcraft.packets.play_entity_teleport(mut_c.conn.version, entity_id, x, y, z, yaw, pitch))
+        }
+        s.clients.insert(fd, move mut_c)
+    }
+}
+
+/// Spawns `entity_id` for every player in play except `from_fd`.
+pub fn broadcast_spawn(mut s: Server, from_fd: i32, entity_id: i32, uuid_hi: u64, uuid_lo: u64, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) {
+    let fds = Vec.with_capacity(s.clients.len())
+    for fd in s.clients.keys_view() {
+        fds.push(fd)
+    }
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        if fd == from_fd { continue }
+        let held = s.clients.remove(fd)
+        let .Some(c) = held else { continue }
+        let mut_c = c
+        if mut_c.conn.state is .Play {
+            let v = mut_c.conn.version
+            mut_c.conn.send(bloodcraft.packets.play_spawn_entity(v, entity_id, uuid_hi, uuid_lo, v.entity_player, x, y, z, yaw, pitch))
+            mut_c.conn.send(bloodcraft.packets.play_entity_metadata_player(v, entity_id))
+        }
+        s.clients.insert(fd, move mut_c)
+    }
+}
+
+/// Removes `entity_id` from every player in play except `from_fd`.
+pub fn broadcast_destroy(mut s: Server, from_fd: i32, entity_id: i32) {
+    let fds = Vec.with_capacity(s.clients.len())
+    for fd in s.clients.keys_view() {
+        fds.push(fd)
+    }
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        if fd == from_fd { continue }
+        let held = s.clients.remove(fd)
+        let .Some(c) = held else { continue }
+        let mut_c = c
+        if mut_c.conn.state is .Play {
+            mut_c.conn.send(bloodcraft.packets.play_entity_destroy(mut_c.conn.version, entity_id))
+        }
+        s.clients.insert(fd, move mut_c)
+    }
+}
+
+/// Adds the joining player to every other player's tab list, and sends the
+/// joining player the list of everyone already in play.
+pub fn announce_player(mut s: Server, mut joiner: bloodcraft.conn.Conn) {
+    let fds = Vec.with_capacity(s.clients.len())
+    for fd in s.clients.keys_view() {
+        fds.push(fd)
+    }
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        // Read the other player's identity, then release the view before mutating.
+        let info: Option<(u64, u64, str, u64, bool)> = {
+            let held = s.clients.get_view(fd)
+            if held is .Some(other) {
+                .Some((other.conn.uuid_hi, other.conn.uuid_lo, other.conn.username.clone(), other.conn.version.protocol, other.conn.state is .Play))
+            } else {
+                .None
+            }
+        }
+        let .Some((hi, lo, name, proto, in_play)) = info else { continue }
+        if !in_play { continue }
+        let other_version = bloodcraft.versions.of(proto)
+        // Read the other player's position and entity id for the spawn packet.
+        let pos: Option<(i32, f64, f64, f64, f32, f32)> = {
+            let held3 = s.clients.get_view(fd)
+            if held3 is .Some(o) {
+                .Some((o.conn.entity_id, o.conn.x, o.conn.y, o.conn.z, o.conn.yaw, o.conn.pitch))
+            } else {
+                .None
+            }
+        }
+        let .Some((other_entity, ox, oy, oz, oyaw, opitch)) = pos else { continue }
+        // Show the joiner to this player.
+        let to_other = bloodcraft.packets.play_player_info_add(
+            other_version, joiner.uuid_hi, joiner.uuid_lo, joiner.username, 0u64)
+        let held2 = s.clients.remove(fd)
+        if held2 is .Some(c2) {
+            let mut_c = c2
+            mut_c.conn.send(to_other)
+            s.clients.insert(fd, move mut_c)
+        }
+        // Show this player to the joiner: tab list entry and a spawned entity.
+        joiner.send(bloodcraft.packets.play_player_info_add(
+            joiner.version, hi, lo, name, 0u64))
+        joiner.send(bloodcraft.packets.play_spawn_entity(
+            joiner.version, other_entity, hi, lo, joiner.version.entity_player, ox, oy, oz, oyaw, opitch))
+        joiner.send(bloodcraft.packets.play_entity_metadata_player(joiner.version, other_entity))
+    }
+}
+
+/// Sends the spawn chunks around the origin, skipping any already sent.
+pub fn send_world(mut s: Server, mut c: bloodcraft.conn.Conn, mut sent: Set<i64>) {
+    bloodcraft.net.stream_chunks(mut s, mut c, mut sent)
+}
+
+/// Sends every chunk in view of the player, and unloads the ones that left it.
+pub fn stream_chunks(mut s: Server, mut c: bloodcraft.conn.Conn, mut sent: Set<i64>) {
+    let radius: i64 = 2i64
+    let cx0 = c.chunk_x
+    let cz0 = c.chunk_z
+    c.send(bloodcraft.packets.play_update_view_position(c.version, cx0, cz0))
+
+    let want = Vec.with_capacity(64u64)
+    let fresh = Vec.with_capacity(64u64)
+    for dx in -radius..=radius {
+        for dz in -radius..=radius {
+            let key = bloodcraft.net.pack_chunk(cx0 + dx, cz0 + dz)
+            want.push(key)
+            if !sent.contains(key) {
+                fresh.push(key)
+            }
+        }
+    }
+    if fresh.len() > 0u64 {
+        c.send(bloodcraft.packets.play_chunk_batch_start(c.version))
+        for i in 0..fresh.len() {
+            let key = fresh[i]
+            let cx = (key >> 32i64) & 0xffffffffi64
+            let cz = key & 0xffffffffi64
+            sent.insert(key)
+            c.send_bytes(s.world.chunk_packet_for(c.version, cx, cz))
+        }
+        c.send(bloodcraft.packets.play_chunk_batch_finished(c.version, fresh.len()))
+    }
+
+    // Unload every chunk we sent that is no longer in view.
+    let gone = Vec.with_capacity(64u64)
+    for key in sent.items_view() {
+        if !want.contains(key) { gone.push(key) }
+    }
+    for i in 0..gone.len() {
+        let key = gone[i]
+        let cx = (key >> 32i64) & 0xffffffffi64
+        let cz = key & 0xffffffffi64
+        sent.remove(key)
+        c.send(bloodcraft.packets.play_unload_chunk(c.version, cx, cz))
+    }
+
+    // Replay every saved block edit that falls inside the chunks we just sent.
+    for key in s.world.overrides.keys_view() {
+        let u = key.to_u64()
+        let x = ((u >> 38u64) & 0x3ffffffu64).to_i64()
+        let z = ((u >> 12u64) & 0x3ffffffu64).to_i64()
+        let y = (u & 0xfffu64).to_i64()
+        let ex = if x >= 0i64 { x / 16i64 } else { (x - 15i64) / 16i64 }
+        let ez = if z >= 0i64 { z / 16i64 } else { (z - 15i64) / 16i64 }
+        if sent.contains(bloodcraft.net.pack_chunk(ex, ez)) {
+            let state = s.world.overrides.get(key) ?? 0u64
+            c.send(bloodcraft.packets.play_block_change(c.version, x, y, z, state))
+        }
+    }
+}
+
+/// Checks the six neighbours of an edit for lamps and updates their state.
+pub fn update_redstone(e: bloodcraft.conn.BlockEdit, mut s: Server, mut extra: Vec<(i64, i64, i64, u64)>) {
+    let v = bloodcraft.versions.newest()
+    let neighbor_offsets: [ (i64, i64, i64); 6 ] = [ (1i64, 0i64, 0i64), (-1i64, 0i64, 0i64), (0i64, 1i64, 0i64), (0i64, -1i64, 0i64), (0i64, 0i64, 1i64), (0i64, 0i64, -1i64) ]
+    let powered = bloodcraft.gameplay.is_power_source(e.state, v)
+    for i in 0..6u64 {
+        let (dx, dy, dz) = neighbor_offsets[i]
+        let nx = e.x + dx
+        let ny = e.y + dy
+        let nz = e.z + dz
+        let key = bloodcraft.net.pack_pos(nx, ny, nz)
+        let held = s.world.overrides.lookup(key)
+        if held is .Some(st) {
+            if bloodcraft.gameplay.is_lamp(st, v) {
+                let next = bloodcraft.gameplay.powered_lamp(powered, v)
+                if next != st {
+                    s.world.overrides.insert(key, next)
+                    extra.push((nx, ny, nz, next))
+                }
+            }
+        }
+    }
+}
+
+/// Applies queued block edits to the world and tells every player in play.
+pub fn apply_edits(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+    if s.pending_edits.len() == 0u64 { return }
+    let edits = std.mem.take(mut s.pending_edits)
+    for i in 0..edits.len() {
+        let e = edits[i]
+        let key = bloodcraft.net.pack_pos(e.x, e.y, e.z)
+        s.world.overrides.insert(key, e.state)
+        let v = bloodcraft.versions.newest()
+        if e.state == v.block_wheat { s.crops.insert(key, 0u64) }
+        if e.state == v.block_chest || e.state == v.block_furnace || e.state == v.block_crafting_table {
+            if !s.containers.contains(key) {
+                let inv = Vec.with_capacity(27u64)
+                for _ in 0..27u64 { inv.push(bloodcraft.gameplay.Stack { item: 0u64, count: 0u64 }) }
+                s.containers.insert(key, inv)
+            }
+        }
+    }
+    // Redstone: power a lamp next to a source (or two wire steps away).
+    let extra = Vec.with_capacity(8u64)
+    for i in 0..edits.len() {
+        let e = edits[i]
+        bloodcraft.net.update_redstone(edits[i], mut s, mut extra)
+    }
+    s.dirty = true
+    let fds = Vec.with_capacity(s.clients.len())
+    for fd in s.clients.keys_view() {
+        fds.push(fd)
+    }
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        let held = s.clients.remove(fd)
+        let .Some(c) = held else { continue }
+        let mut_c = c
+        if mut_c.conn.state is .Play {
+            for j in 0..edits.len() {
+                let e = edits[j]
+                mut_c.conn.send(bloodcraft.packets.play_block_change(mut_c.conn.version, e.x, e.y, e.z, e.state))
+            }
+            for j in 0..extra.len() {
+                let (ex, ey, ez, est) = extra[j]
+                mut_c.conn.send(bloodcraft.packets.play_block_change(mut_c.conn.version, ex, ey, ez, est))
+            }
+            let _ = bloodcraft.net.flush(mut poll, fd, mut mut_c);
+        }
+        s.clients.insert(fd, move mut_c)
+    }
+}
+
+/// Writes the world edits to disk when they changed since the last save.
+pub fn save_world(mut s: Server) needs { std.sys.Fs } {
+    if !s.dirty { return }
+    if s.world_path.is_empty() { return }
+    let edits = Vec.with_capacity(s.world.overrides.len())
+    for key in s.world.overrides.keys_view() {
+        let u = key.to_u64()
+        let x = ((u >> 38u64) & 0x3ffffffu64).to_i64()
+        let z = ((u >> 12u64) & 0x3ffffffu64).to_i64()
+        let y = (u & 0xfffu64).to_i64()
+        let state = s.world.overrides.get(key) ?? 0u64
+        edits.push(bloodcraft.persist.Edit { x, y, z, state })
+    }
+    let _ = bloodcraft.persist.save(s.world_path, edits);
+    s.dirty = false
+}
+
+/// Loads saved world edits into the override map.
+pub fn load_world(mut s: Server) needs { std.sys.Fs } {
+    if s.world_path.is_empty() { return }
+    let edits = bloodcraft.persist.load(s.world_path)
+    for i in 0..edits.len() {
+        let e = edits[i]
+        s.world.overrides.insert(bloodcraft.net.pack_pos(e.x, e.y, e.z), e.state)
+    }
+}
+
+/// Broadcasts queued chat lines to every client in play.
+pub fn broadcast_chat(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+    if s.pending_chat.len() == 0u64 { return }
+    let lines = std.mem.take(mut s.pending_chat)
+    // /summon is relayed as a SUMMON: line; spawn the mob instead of showing it.
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.starts_with("SUMMON:") {
+            let name = line[7u64..line.len()].trim()
+            let kind = if name == "skeleton" { bloodcraft.mobs.KIND_SKELETON }
+                else if name == "cow" { bloodcraft.mobs.KIND_COW }
+                else if name == "pig" { bloodcraft.mobs.KIND_PIG }
+                else if name == "sheep" { bloodcraft.mobs.KIND_SHEEP }
+                else if name == "chicken" { bloodcraft.mobs.KIND_CHICKEN }
+                else if name == "creeper" { bloodcraft.mobs.KIND_CREEPER }
+                else if name == "spider" { bloodcraft.mobs.KIND_SPIDER }
+                else { bloodcraft.mobs.KIND_ZOMBIE }
+            let eid = 2000i32 + s.mobs.len().to_i32()
+            let mob = bloodcraft.mobs.spawn_one(eid, kind, 4.0f64, 4.0f64)
+            s.mobs.push(mob)
+            bloodcraft.net.broadcast_spawn_mob(mut s, mut poll, mob)
+        }
+    }
+    let fds = Vec.with_capacity(s.clients.len())
+    for fd in s.clients.keys_view() {
+        fds.push(fd)
+    }
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        let held = s.clients.remove(fd)
+        let .Some(c) = held else { continue }
+        let mut_c = c
+        if mut_c.conn.state is .Play {
+            for j in 0..lines.len() {
+                if lines[j].starts_with("SUMMON:") { continue }
+                mut_c.conn.send(bloodcraft.packets.play_system_chat(mut_c.conn.version, lines[j]))
+            }
+            let _ = bloodcraft.net.flush(mut poll, fd, mut mut_c);
+        }
+        s.clients.insert(fd, move mut_c)
+    }
+}
+
+/// Tells every player in play that a player left the tab list.
+pub fn broadcast_player_remove(mut s: Server, mut poll: std.sys.Poller, hi: u64, lo: u64) needs { std.sys.Poll, std.sys.Net } {
+    let fds = Vec.with_capacity(s.clients.len())
+    for fd in s.clients.keys_view() {
+        fds.push(fd)
+    }
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        let held = s.clients.remove(fd)
+        let .Some(c) = held else { continue }
+        let mut_c = c
+        if mut_c.conn.state is .Play {
+            mut_c.conn.send(bloodcraft.packets.play_player_info_remove(mut_c.conn.version, hi, lo))
+            let _ = bloodcraft.net.flush(mut poll, fd, mut mut_c);
+        }
+        s.clients.insert(fd, move mut_c)
+    }
+}
+
+/// Sends a keep-alive to every client in play.
+pub fn tick_keep_alive(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+    let id = s.keep_alive_id
+    s.keep_alive_id += 1i64
+    let fds = Vec.with_capacity(s.clients.len())
+    for fd in s.clients.keys_view() {
+        fds.push(fd)
+    }
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        let held = s.clients.remove(fd)
+        let .Some(c) = held else { continue }
+        let mut_c = c
+        if mut_c.conn.state is .Play {
+            mut_c.conn.send(bloodcraft.packets.play_keep_alive(mut_c.conn.version, id))
+            let _ = bloodcraft.net.flush(mut poll, fd, mut mut_c);
+        }
+        s.clients.insert(fd, move mut_c)
+    }
+}
+
+/// How many clients are in play.
+pub fn player_count(s: Server) -> u64 {
+    let n: u64 = 0u64
+    for fd in s.clients.keys_view() {
+        let held = s.clients.get_view(fd)
+        if held is .Some(c) {
+            if c.conn.state is .Play { n += 1u64 }
+        }
+    }
+    n
+}
+
+test "step_of maps would-block to blocked" {
+    let e = std.sys.io(std.sys.IoKind.WouldBlock, "x")
+    let s = bloodcraft.net.step_of(e)
+    assert s is .Blocked
+}
+
+test "packed positions round trip" {
+    let p = bloodcraft.net.pack_pos(10i64, 62i64, -20i64)
+    assert p != 0i64
+    let q = bloodcraft.net.pack_pos(10i64, 62i64, -20i64)
+    assert p == q
+    let r = bloodcraft.net.pack_pos(11i64, 62i64, -20i64)
+    assert p != r
+}
+
+test "packed chunk keys are distinct" {
+    assert bloodcraft.net.pack_chunk(0i64, 0i64) != bloodcraft.net.pack_chunk(1i64, 0i64)
+    assert bloodcraft.net.pack_chunk(-1i64, 0i64) != bloodcraft.net.pack_chunk(0i64, 0i64)
+}

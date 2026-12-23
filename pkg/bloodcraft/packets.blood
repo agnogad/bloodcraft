@@ -1,0 +1,944 @@
+namespace bloodcraft.packets
+
+// Clientbound packet builders for Minecraft 1.20.4 through 26.1.
+// Every function returns a complete framed packet: varint length, packet id,
+// payload. Packet ids come from bloodcraft.versions; the structural
+// differences between versions are handled by the feature flags there.
+
+// ---- helpers ---------------------------------------------------------
+
+/// A framed packet whose payload is a single packet id and no fields.
+pub fn empty(id: u64) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(8u64)
+    w.varint(id)
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// An NBT string component: a compound with one `text` string field.
+/// The client renders this as a chat message.
+pub fn text_nbt(mut w: bloodcraft.protocol.Writer, text: str) {
+    w.u8(0x0au8)          // TAG_Compound
+    w.u8(0x08u8)          // TAG_String
+    w.u16(4u16)           // name length
+    w.bytes(std.bytes.of_str("text"))
+    w.u16(text.len().to_u16())
+    w.bytes(std.bytes.of_str(text))
+    w.u8(0x00u8)          // TAG_End
+}
+
+// ---- status ----------------------------------------------------------
+
+/// The JSON the client shows in the server list.
+pub fn status_json(motd: str, players: u64, max_players: u64, protocol: u64, version: str) -> str {
+    "{\"version\":{\"name\":\"$version\",\"protocol\":$protocol},\"players\":{\"max\":$max_players,\"online\":$players},\"description\":{\"text\":\"$motd\"}}"
+}
+
+pub fn status_response(v: bloodcraft.versions.Version, json: str) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(256u64)
+    w.varint(v.status_toClient_server_info)
+    w.str(json)
+    bloodcraft.protocol.frame(w.view())
+}
+
+pub fn status_pong(v: bloodcraft.versions.Version, payload: i64) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(16u64)
+    w.varint(v.status_toClient_ping)
+    w.i64(payload)
+    bloodcraft.protocol.frame(w.view())
+}
+
+// ---- login -----------------------------------------------------------
+
+/// The login success packet: uuid, username, no properties.
+pub fn login_success(v: bloodcraft.versions.Version, uuid_hi: u64, uuid_lo: u64, username: str) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(64u64)
+    w.varint(v.login_toClient_success)
+    w.uuid(uuid_hi, uuid_lo)
+    w.str(username)
+    w.varint(0u64)
+    if bloodcraft.versions.strict_error_handling(v) { w.bool(false) }
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// Tells the client to switch to encrypted transport: serverId, DER public
+/// key and a 4-byte verify token.
+pub fn login_encryption_begin(v: bloodcraft.versions.Version, server_id: str, pubkey: Vec<u8>, verify_token: Vec<u8>) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(pubkey.len() + 64u64)
+    w.varint(v.login_toServer_encryption_begin)
+    w.str(server_id)
+    w.byte_array(pubkey.view_of())
+    w.byte_array(verify_token.view_of())
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// A login-phase disconnect with a plain text reason.
+pub fn login_disconnect(v: bloodcraft.versions.Version, reason: str) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(128u64)
+    w.varint(v.login_toClient_disconnect)
+    w.str(reason)
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// Tells the client to compress everything at or above `threshold` bytes.
+pub fn login_compress(v: bloodcraft.versions.Version, threshold: u64) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(16u64)
+    w.varint(v.login_toClient_compress)
+    w.varint(threshold)
+    bloodcraft.protocol.frame(w.view())
+}
+
+// ---- configuration ---------------------------------------------------
+
+/// The configuration-phase finish: tells the client to switch to play.
+pub fn finish_configuration(v: bloodcraft.versions.Version) -> std.bytes.Bytes {
+    bloodcraft.packets.empty(v.configuration_toClient_finish_configuration)
+}
+
+/// A configuration keep-alive.
+pub fn config_keep_alive(v: bloodcraft.versions.Version, id: i64) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(16u64)
+    w.varint(v.configuration_toClient_keep_alive)
+    w.i64(id)
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// A configuration-phase disconnect (the reason is an NBT component).
+pub fn config_disconnect(v: bloodcraft.versions.Version, reason: str) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(128u64)
+    w.varint(v.configuration_toClient_disconnect)
+    bloodcraft.packets.text_nbt(mut w, reason)
+    bloodcraft.protocol.frame(w.view())
+}
+
+// ---- play ------------------------------------------------------------
+
+/// The join packet. `entity_id` is the player's entity id. `dimension` is the
+/// index into the dimension_type registry: 0 overworld, 2 the_end, 3 the_nether.
+pub fn play_login(v: bloodcraft.versions.Version, entity_id: i32, view_distance: u64) -> std.bytes.Bytes {
+    bloodcraft.packets.play_login_in(v, entity_id, view_distance, 0u64, "minecraft:overworld")
+}
+
+/// The join packet for a specific dimension.
+pub fn play_login_in(v: bloodcraft.versions.Version, entity_id: i32, view_distance: u64, dimension: u64, dim_name: str) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(128u64)
+    w.varint(v.play_toClient_login)
+    w.i32(entity_id)
+    w.bool(false)                       // isHardcore
+    w.varint(1u64)                      // worldNames count
+    w.str(dim_name)
+    w.varint(20u64)                     // maxPlayers
+    w.varint(view_distance)             // viewDistance
+    w.varint(view_distance)             // simulationDistance
+    w.bool(false)                       // reducedDebugInfo
+    w.bool(true)                        // enableRespawnScreen
+    w.bool(false)                       // doLimitedCrafting
+    if bloodcraft.versions.world_state_login(v) {
+        // worldState (SpawnInfo)
+        w.varint(dimension)             // dimension index
+        w.str(dim_name)                 // name
+        w.i64(0i64)                     // hashedSeed
+        w.u8(0u8)                       // gamemode survival
+        w.u8(0xffu8)                    // previousGamemode = -1
+        w.bool(false)                   // isDebug
+        w.bool(true)                    // isFlat
+        w.bool(false)                   // death: Option None
+        w.varint(0u64)                  // portalCooldown
+        if v.protocol >= 768u64 { w.varint(63u64) }   // seaLevel (1.21.3+)
+        w.bool(false)                   // enforcesSecureChat
+    } else {
+        // 1.20.4: the world fields are inline, not a SpawnInfo.
+        w.str(dim_name)                 // worldType
+        w.str(dim_name)                 // worldName
+        w.i64(0i64)                     // hashedSeed
+        w.u8(0u8)                       // gameMode
+        w.u8(0xffu8)                    // previousGameMode
+        w.bool(false)                   // isDebug
+        w.bool(true)                    // isFlat
+        w.bool(false)                   // death: Option None
+        w.varint(0u64)                  // portalCooldown
+    }
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// A respawn packet that moves the player to another dimension.
+pub fn play_respawn(v: bloodcraft.versions.Version, dimension: u64, dim_name: str) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(128u64)
+    w.varint(v.play_toClient_respawn)
+    if v.protocol >= 766u64 {
+        w.varint(dimension)
+        w.str(dim_name)
+        w.i64(0i64)
+        w.u8(0u8)
+        w.u8(0xffu8)
+        w.bool(false)
+        w.bool(true)
+        w.bool(false)
+        w.varint(0u64)
+        if v.protocol >= 768u64 { w.varint(63u64) }
+        w.u8(0u8)                       // copyMetadata: keep nothing
+    } else {
+        w.str(dim_name)
+        w.str(dim_name)
+        w.i64(0i64)
+        w.i8(0i8)
+        w.u8(0xffu8)
+        w.bool(false)
+        w.bool(true)
+        w.bool(false)
+        w.varint(0u64)
+        w.bool(false)
+    }
+    bloodcraft.protocol.frame(w.view())
+}
+
+pub fn play_keep_alive(v: bloodcraft.versions.Version, id: i64) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(16u64)
+    w.varint(v.play_toClient_keep_alive)
+    w.i64(id)
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// Teleport the player to a position. `flags` 0 means absolute.
+pub fn play_position(v: bloodcraft.versions.Version, teleport_id: u64, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(64u64)
+    w.varint(v.play_toClient_position)
+    if bloodcraft.versions.position_new(v) {
+        // 1.21.3+: teleportId first, then the target and its deltas.
+        w.varint(teleport_id)
+        w.f64(x)
+        w.f64(y)
+        w.f64(z)
+        w.f64(0.0f64)
+        w.f64(0.0f64)
+        w.f64(0.0f64)
+        w.f32(yaw)
+        w.f32(pitch)
+        w.i32(0i32)                     // relative flags: all absolute
+    } else {
+        w.f64(x)
+        w.f64(y)
+        w.f64(z)
+        w.f32(yaw)
+        w.f32(pitch)
+        if bloodcraft.versions.position_flags_u32(v) {
+            w.i32(0i32)                 // 1.20.5+: u32 bitfield
+        } else {
+            w.u8(0u8)                   // 1.20.4: i8 bitfield
+        }
+        w.varint(teleport_id)
+    }
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// The world spawn point. 1.21.9+ sends a RespawnData instead of a position.
+pub fn play_spawn_position(v: bloodcraft.versions.Version, x: i64, y: i64, z: i64, angle: f32) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(48u64)
+    w.varint(v.play_toClient_spawn_position)
+    if bloodcraft.versions.respawn_data(v) {
+        w.str("minecraft:overworld")    // GlobalPos.dimensionName
+        bloodcraft.packets.write_position(mut w, x, y, z)
+        w.f32(angle)                    // yaw
+        w.f32(0.0f32)                   // pitch
+    } else {
+        bloodcraft.packets.write_position(mut w, x, y, z)
+        w.f32(angle)
+    }
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// A packed block position: x 26 bits, z 26 bits, y 12 bits.
+pub fn write_position(mut w: bloodcraft.protocol.Writer, x: i64, y: i64, z: i64) {
+    let px = (x & 0x3ffffffi64).to_u64()
+    let pz = (z & 0x3ffffffi64).to_u64()
+    let py = (y & 0xfffi64).to_u64()
+    let packed = (px << 38u64) | (pz << 12u64) | py
+    w.i64(packed.to_i64())
+}
+
+pub fn play_update_time(v: bloodcraft.versions.Version, age: i64, time: i64) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(32u64)
+    w.varint(v.play_toClient_update_time)
+    w.i64(age)
+    if v.protocol >= 775u64 {
+        // 26.1: the day time moved into a clockUpdates array.
+        w.varint(0u64)
+    } else {
+        w.i64(time)
+        if bloodcraft.versions.time_daylight(v) { w.bool(true) }
+    }
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// Game state change. reason 3 = change game mode, value is the mode.
+pub fn play_game_state(v: bloodcraft.versions.Version, reason: u8, value: f32) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(16u64)
+    w.varint(v.play_toClient_game_state_change)
+    w.u8(reason)
+    w.f32(value)
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// A system chat message rendered from plain text.
+pub fn play_system_chat(v: bloodcraft.versions.Version, text: str) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(128u64)
+    w.varint(v.play_toClient_system_chat)
+    bloodcraft.packets.text_nbt(mut w, text)
+    w.bool(false)
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// An action bar message (the text above the hotbar).
+pub fn play_action_bar(v: bloodcraft.versions.Version, text: str) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(128u64)
+    w.varint(v.play_toClient_action_bar)
+    bloodcraft.packets.text_nbt(mut w, text)
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// The title text packet.
+pub fn play_title_text(v: bloodcraft.versions.Version, text: str) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(128u64)
+    w.varint(v.play_toClient_set_title_text)
+    bloodcraft.packets.text_nbt(mut w, text)
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// The subtitle packet.
+pub fn play_title_subtitle(v: bloodcraft.versions.Version, subtitle: str) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(128u64)
+    w.varint(v.play_toClient_set_title_subtitle)
+    bloodcraft.packets.text_nbt(mut w, subtitle)
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// The title fade timings.
+pub fn play_title_time(v: bloodcraft.versions.Version, fade_in: i32, stay: i32, fade_out: i32) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(32u64)
+    w.varint(v.play_toClient_set_title_time)
+    w.i32(fade_in)
+    w.i32(stay)
+    w.i32(fade_out)
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// A title screen: text, then the fade timings.
+pub fn play_title(v: bloodcraft.versions.Version, text: str, subtitle: str) -> std.bytes.Bytes {
+    bloodcraft.packets.play_title_text(v, text)
+}
+
+pub fn play_update_view_distance(v: bloodcraft.versions.Version, distance: u64) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(16u64)
+    w.varint(v.play_toClient_update_view_distance)
+    w.varint(distance)
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// Tells the client which chunk is the centre of its view.
+pub fn play_update_view_position(v: bloodcraft.versions.Version, cx: i64, cz: i64) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(24u64)
+    w.varint(v.play_toClient_update_view_position)
+    w.varint(cx.to_u64())
+    w.varint(cz.to_u64())
+    bloodcraft.protocol.frame(w.view())
+}
+
+pub fn play_chunk_batch_start(v: bloodcraft.versions.Version) -> std.bytes.Bytes {
+    bloodcraft.packets.empty(v.play_toClient_chunk_batch_start)
+}
+
+pub fn play_chunk_batch_finished(v: bloodcraft.versions.Version, batch_size: u64) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(16u64)
+    w.varint(v.play_toClient_chunk_batch_finished)
+    w.varint(batch_size)
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// A chunk packet for the flat world at chunk (cx, cz).
+pub fn play_map_chunk(v: bloodcraft.versions.Version, cx: i64, cz: i64, sections: Vec<bloodcraft.world.Section>) -> std.bytes.Bytes {
+    let biomes = bloodcraft.terrain.build_biomes(v, cx, cz)
+    let body = bloodcraft.protocol.Writer.with_capacity(8192u64)
+    bloodcraft.world.write_chunk_body_biomes(mut body, sections, biomes, v)
+
+    let w = bloodcraft.protocol.Writer.with_capacity(8192u64)
+    w.varint(v.play_toClient_map_chunk)
+    w.i32(cx.to_i32())
+    w.i32(cz.to_i32())
+    if bloodcraft.versions.chunk_array_heightmap(v) {
+        bloodcraft.world.write_heightmap_array(mut w, 62u64)
+    } else {
+        bloodcraft.world.write_heightmap_nbt(mut w, 62u64)
+    }
+    w.byte_array(body.view())
+    w.varint(0u64)                      // blockEntities
+    w.varint(0u64)                      // skyLightMask
+    w.varint(0u64)                      // blockLightMask
+    w.varint(0u64)                      // emptySkyLightMask
+    w.varint(0u64)                      // emptyBlockLightMask
+    w.varint(0u64)                      // skyLight array
+    w.varint(0u64)                      // blockLight array
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// A single block change.
+pub fn play_block_change(v: bloodcraft.versions.Version, x: i64, y: i64, z: i64, state: u64) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(32u64)
+    w.varint(v.play_toClient_block_change)
+    bloodcraft.packets.write_position(mut w, x, y, z)
+    w.varint(state)
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// Tells the client to drop a chunk it no longer needs.
+pub fn play_unload_chunk(v: bloodcraft.versions.Version, cx: i64, cz: i64) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(24u64)
+    w.varint(v.play_toClient_unload_chunk)
+    w.i32(cz.to_i32())
+    w.i32(cx.to_i32())
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// Player abilities: invulnerable, flying, allow flying, creative.
+pub fn play_abilities(v: bloodcraft.versions.Version, invulnerable: bool, flying: bool, allow_flying: bool, creative: bool) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(32u64)
+    w.varint(v.play_toClient_abilities)
+    let mut_flags: u8 = 0u8
+    if invulnerable { mut_flags |= 0x01u8 }
+    if flying { mut_flags |= 0x02u8 }
+    if allow_flying { mut_flags |= 0x04u8 }
+    if creative { mut_flags |= 0x08u8 }
+    w.u8(mut_flags)
+    w.f32(0.05f32)
+    w.f32(0.1f32)
+    bloodcraft.protocol.frame(w.view())
+}
+
+pub fn play_difficulty(v: bloodcraft.versions.Version, difficulty: u8, locked: bool) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(16u64)
+    w.varint(v.play_toClient_difficulty)
+    if bloodcraft.versions.difficulty_varint(v) {
+        w.varint(difficulty.to_u64())
+    } else {
+        w.u8(difficulty)
+    }
+    w.bool(locked)
+    bloodcraft.protocol.frame(w.view())
+}
+
+pub fn play_update_health(v: bloodcraft.versions.Version, health: f32) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(16u64)
+    w.varint(v.play_toClient_update_health)
+    w.f32(health)
+    w.varint(20u64)
+    w.f32(5.0f32)
+    bloodcraft.protocol.frame(w.view())
+}
+
+pub fn play_held_item(v: bloodcraft.versions.Version, slot: u8) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(8u64)
+    w.varint(v.play_toClient_held_item_slot)
+    if bloodcraft.versions.held_item_varint(v) {
+        w.varint(slot.to_u64())
+    } else {
+        w.u8(slot)
+    }
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// The tab list entry for one player: add_player, update_listed, update_latency.
+pub fn play_player_info_add(v: bloodcraft.versions.Version, uuid_hi: u64, uuid_lo: u64, name: str, latency: u64) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(128u64)
+    w.varint(v.play_toClient_player_info)
+    // action bitflags: add_player (0x01) | update_listed (0x08) | update_latency (0x10)
+    w.u8(0x19u8)
+    w.varint(1u64)                      // one entry
+    w.uuid(uuid_hi, uuid_lo)
+    // add_player: name + properties
+    w.str(name)
+    w.varint(0u64)                      // no properties
+    // update_listed: listed = true
+    w.bool(true)
+    // update_latency: latency in ms
+    w.varint(latency)
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// Removes a player from the tab list.
+pub fn play_player_info_remove(v: bloodcraft.versions.Version, uuid_hi: u64, uuid_lo: u64) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(64u64)
+    w.varint(v.play_toClient_player_info)
+    w.u8(0x01u8)                        // add_player flag off, others off
+    w.varint(1u64)
+    w.uuid(uuid_hi, uuid_lo)
+    // With add_player unset the client treats the entry as a removal only when
+    // the listed flag is cleared; send update_listed = false instead.
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// The header and footer above the tab list.
+pub fn play_playerlist_header(v: bloodcraft.versions.Version, header: str, footer: str) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(256u64)
+    w.varint(v.play_toClient_playerlist_header)
+    bloodcraft.packets.text_nbt(mut w, header)
+    bloodcraft.packets.text_nbt(mut w, footer)
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// A sound effect at a world position. `sound_id` is the registry id.
+/// The sound holder is one varint: 0 means an inline sound name follows,
+/// anything else is `sound_id + 1`.
+pub fn play_sound(v: bloodcraft.versions.Version, sound_id: u64, category: u64, x: i32, y: i32, z: i32, volume: f32, pitch: f32) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(64u64)
+    w.varint(v.play_toClient_sound_effect)
+    w.varint(sound_id + 1u64)
+    w.varint(category)
+    w.i32(x)
+    w.i32(y)
+    w.i32(z)
+    w.f32(volume)
+    w.f32(pitch)
+    w.i64(0i64)
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// A particle burst at a world position. `particle_id` is the version's
+/// particle id (0 = angry_villager, 4 = cloud, 5 = crit on 1.21.4).
+pub fn play_particle(v: bloodcraft.versions.Version, particle_id: u64, x: f64, y: f64, z: f64, count: i32) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(64u64)
+    w.varint(v.play_toClient_world_particles)
+    if v.protocol < 770u64 {
+        // 1.20.4 - 1.21.4: particle id first, then flags and position.
+        w.varint(particle_id)
+        w.bool(false)                   // long distance
+        w.f64(x)
+        w.f64(y)
+        w.f64(z)
+        w.f32(0.0f32)
+        w.f32(0.0f32)
+        w.f32(0.0f32)
+        w.f32(0.0f32)
+        w.i32(count)
+        // particle data for id 0 (angry_villager) is empty; for others it varies.
+    } else {
+        // 1.21.5+: flags first, then position, then the particle struct.
+        w.bool(false)                   // long distance
+        w.bool(false)                   // always show
+        w.f64(x)
+        w.f64(y)
+        w.f64(z)
+        w.f32(0.0f32)
+        w.f32(0.0f32)
+        w.f32(0.0f32)
+        w.f32(0.0f32)
+        w.i32(count)
+        w.varint(particle_id)
+    }
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// Creates a scoreboard objective (action 0) and shows it on the sidebar.
+pub fn play_scoreboard_create(v: bloodcraft.versions.Version, name: str, title: str) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(128u64)
+    w.varint(v.play_toClient_scoreboard_objective)
+    w.str(name)
+    w.i8(0i8)                           // action 0 = create
+    bloodcraft.packets.text_nbt(mut w, title)
+    w.varint(0u64)                      // type 0 = integer
+    w.bool(false)                       // no number format
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// Sets one line of a scoreboard objective.
+pub fn play_scoreboard_score(v: bloodcraft.versions.Version, objective: str, entry: str, value: i64) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(96u64)
+    w.varint(v.play_toClient_scoreboard_score)
+    w.str(entry)
+    w.str(objective)
+    w.varint(value.to_u64())
+    w.bool(false)                       // no display name
+    w.bool(false)                       // no number format
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// Shows a scoreboard objective in a display slot (1 = sidebar).
+pub fn play_scoreboard_display(v: bloodcraft.versions.Version, objective: str) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(48u64)
+    w.varint(v.play_toClient_scoreboard_display_objective)
+    w.varint(1u64)                      // slot 1 = sidebar
+    w.str(objective)
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// A boss bar: create (action 0), update health (2), remove (1).
+pub fn play_boss_bar(v: bloodcraft.versions.Version, uuid_hi: u64, uuid_lo: u64, title: str, health: f32) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(128u64)
+    w.varint(v.play_toClient_boss_bar)
+    w.uuid(uuid_hi, uuid_lo)
+    w.varint(0u64)                      // action 0 = add
+    bloodcraft.packets.text_nbt(mut w, title)
+    w.f32(health)
+    w.varint(0u64)                      // color pink
+    w.varint(0u64)                      // division none
+    w.u8(0u8)                           // flags
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// The experience bar.
+pub fn play_experience(v: bloodcraft.versions.Version, bar: f32, level: u64, total: u64) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(24u64)
+    w.varint(v.play_toClient_experience)
+    w.f32(bar)
+    w.varint(level)
+    w.varint(total)
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// Writes an item slot in the shape `v` expects. `count` 0 writes an empty slot.
+pub fn write_slot(mut w: bloodcraft.protocol.Writer, v: bloodcraft.versions.Version, item_id: u64, count: u64) {
+    if v.protocol < 766u64 {
+        // 1.20.4: present bool, then item id, count, no NBT.
+        if count == 0u64 {
+            w.bool(false)
+        } else {
+            w.bool(true)
+            w.varint(item_id)
+            w.u8(count.to_u8())
+            w.u8(0u8)                       // no NBT
+        }
+    } else {
+        // 1.20.5+: count first, then id and component counts.
+        w.varint(count)
+        if count > 0u64 {
+            w.varint(item_id)
+            w.varint(0u64)                  // added components
+            w.varint(0u64)                  // removed components
+        }
+    }
+}
+
+/// Puts an item in one inventory slot. 1.21.4+ has a dedicated packet;
+/// 1.20.4 uses set_slot on window 0.
+pub fn play_set_inventory_slot(v: bloodcraft.versions.Version, slot: u64, item_id: u64, count: u64) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(64u64)
+    if v.protocol >= 768u64 {
+        w.varint(v.play_toClient_set_player_inventory)
+        w.varint(slot)
+        bloodcraft.packets.write_slot(mut w, v, item_id, count)
+    } else {
+        w.varint(v.play_toClient_set_slot)
+        w.u8(0u8)                           // window 0 = player inventory
+        w.varint(0u64)                      // state id
+        w.i16(slot.to_i16())
+        bloodcraft.packets.write_slot(mut w, v, item_id, count)
+    }
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// The whole player inventory (window 0): 41 slots, then the carried item.
+pub fn play_inventory(v: bloodcraft.versions.Version, items: Vec<(u64, u64)>) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(512u64)
+    w.varint(v.play_toClient_window_items)
+    w.u8(0u8)                               // window 0 = player inventory
+    w.varint(0u64)                          // state id
+    w.varint(items.len())
+    for i in 0..items.len() {
+        let (id, count) = items[i]
+        bloodcraft.packets.write_slot(mut w, v, id, count)
+    }
+    bloodcraft.packets.write_slot(mut w, v, 0u64, 0u64)   // carried item: empty
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// A kick with a plain text reason.
+pub fn play_kick(v: bloodcraft.versions.Version, reason: str) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(128u64)
+    w.varint(v.play_toClient_kick_disconnect)
+    bloodcraft.packets.text_nbt(mut w, reason)
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// A death combat message, shown on the death screen.
+pub fn play_death_combat_event(v: bloodcraft.versions.Version, player_id: i32, message: str) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(128u64)
+    w.varint(v.play_toClient_death_combat_event)
+    w.varint(player_id.to_u64())
+    bloodcraft.packets.text_nbt(mut w, message)
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// The advancement tree: one root advancement, already completed.
+pub fn play_advancements(v: bloodcraft.versions.Version) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(512u64)
+    w.varint(v.play_toClient_advancements)
+    w.bool(false)                       // reset
+    w.varint(1u64)                      // one advancement
+    w.str("bloodcraft:root")
+    w.bool(false)                       // no parent
+    w.bool(true)                        // display data present
+    bloodcraft.packets.text_nbt(mut w, "Bloodcraft")
+    bloodcraft.packets.text_nbt(mut w, "Join the world")
+    bloodcraft.packets.write_slot(mut w, v, v.item_stone, 1u64)
+    w.varint(0u64)                      // frameType task
+    w.i32(0i32)                         // flags: no background, no toast (bitfield 32)
+    w.f32(0.0f32)
+    w.f32(0.0f32)
+    w.varint(1u64)                      // requirements count
+    w.varint(1u64)
+    w.str("bloodcraft:root")
+    w.bool(false)                       // sendsTelemetryData
+    w.varint(0u64)                      // identifiers
+    w.varint(1u64)                      // progress mapping count
+    w.str("bloodcraft:root")
+    w.varint(1u64)
+    w.str("bloodcraft:root")
+    w.bool(true)
+    w.i64(1i64)
+    if v.protocol >= 774u64 { w.bool(true) }
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// Statistics entries: (category, statistic, value).
+pub fn play_statistics(v: bloodcraft.versions.Version, category: u64, statistic: u64, value: u64) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(64u64)
+    w.varint(v.play_toClient_statistics)
+    w.varint(1u64)
+    w.varint(category)
+    w.varint(statistic)
+    w.varint(value)
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// A filled map packet: one 128x128 tile.
+pub fn play_map(v: bloodcraft.versions.Version, map_id: u64, scale: i8, locked: bool) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(17000u64)
+    w.varint(v.play_toClient_map)
+    w.varint(map_id)
+    w.i8(scale)
+    w.bool(locked)
+    w.bool(false)                       // no icons
+    w.u8(1u8)                           // columns
+    w.u8(1u8)                           // rows
+    w.u8(0u8)                           // x
+    w.u8(0u8)                           // y
+    let data = Vec.with_capacity(16384u64)
+    for z in 0..128u64 {
+        for x in 0..128u64 {
+            let dx = x.to_i64() - 64i64
+            let dz = z.to_i64() - 64i64
+            let h = bloodcraft.terrain.height_at(dx, dz)
+            let c: u8 = if h < 62i64 { 34u8 }
+                else if h < 64i64 { 42u8 }
+                else if h < 70i64 { 106u8 }
+                else if h < 78i64 { 94u8 }
+                else { 140u8 }
+            data.push(c)
+        }
+    }
+    w.byte_array(data.view_of())
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// Opens a container window.
+pub fn play_open_window(v: bloodcraft.versions.Version, window_id: u64, inv_type: u64, title: str) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(96u64)
+    w.varint(v.play_toClient_open_window)
+    w.varint(window_id)
+    w.varint(inv_type)
+    bloodcraft.packets.text_nbt(mut w, title)
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// The items in a container window (without the carried item and player slots
+/// when used for a chest; full inventory windows use play_inventory).
+pub fn play_window_items_custom(v: bloodcraft.versions.Version, window_id: u64, items: Vec<(u64, u64)>) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(512u64)
+    w.varint(v.play_toClient_window_items)
+    w.u8(window_id.to_u8())
+    w.varint(0u64)                      // state id
+    w.varint(items.len())
+    for i in 0..items.len() {
+        let (id, count) = items[i]
+        bloodcraft.packets.write_slot(mut w, v, id, count)
+    }
+    bloodcraft.packets.write_slot(mut w, v, 0u64, 0u64)
+    bloodcraft.protocol.frame(w.view())
+}
+
+pub fn play_close_window(v: bloodcraft.versions.Version, window_id: u64) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(16u64)
+    w.varint(v.play_toClient_close_window)
+    w.u8(window_id.to_u8())
+    bloodcraft.protocol.frame(w.view())
+}
+
+pub fn play_acknowledge_dig(v: bloodcraft.versions.Version, sequence: u64) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(16u64)
+    w.varint(v.play_toClient_acknowledge_player_digging)
+    w.varint(sequence)
+    bloodcraft.protocol.frame(w.view())
+}
+
+// ---- entities --------------------------------------------------------
+
+/// Spawns an entity. `entity_type` is the version's entity id (player = 147 on
+/// 1.21.4, 124 on 1.20.4).
+pub fn play_spawn_entity(v: bloodcraft.versions.Version, entity_id: i32, uuid_hi: u64, uuid_lo: u64, entity_type: u64, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(96u64)
+    w.varint(v.play_toClient_spawn_entity)
+    w.varint(entity_id.to_u64())
+    w.uuid(uuid_hi, uuid_lo)
+    w.varint(entity_type)
+    w.f64(x)
+    w.f64(y)
+    w.f64(z)
+    if v.protocol >= 773u64 {
+        // 1.21.9+: a quantized lpVec3 (zero velocity is one byte), then angles.
+        w.u8(0u8)
+        w.i8(0i8)
+        w.i8(0i8)
+        w.i8(0i8)
+        w.varint(0u64)
+    } else {
+        w.i8(pitch.to_i8())
+        w.i8(yaw.to_i8())
+        w.i8(0i8)                       // head pitch
+        w.varint(0u64)                  // object data
+        w.i16(0i16)                     // velocity x
+        w.i16(0i16)                     // velocity y
+        w.i16(0i16)                     // velocity z
+    }
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// Teleports an entity to a position.
+pub fn play_entity_teleport(v: bloodcraft.versions.Version, entity_id: i32, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(64u64)
+    w.varint(v.play_toClient_entity_teleport)
+    w.varint(entity_id.to_u64())
+    w.f64(x)
+    w.f64(y)
+    w.f64(z)
+    if v.protocol >= 768u64 {
+        // 1.21.3+: deltas, float angles, relative flags, onGround.
+        w.f64(0.0f64)
+        w.f64(0.0f64)
+        w.f64(0.0f64)
+        w.f32(yaw)
+        w.f32(pitch)
+        w.i32(0i32)
+        w.bool(true)
+    } else {
+        w.i8(yaw.to_i8())
+        w.i8(pitch.to_i8())
+        w.bool(true)
+    }
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// Rotates an entity's head and body.
+pub fn play_entity_look(v: bloodcraft.versions.Version, entity_id: i32, yaw: f32, pitch: f32) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(32u64)
+    w.varint(v.play_toClient_entity_look)
+    w.varint(entity_id.to_u64())
+    w.i8(yaw.to_i8())
+    w.i8(pitch.to_i8())
+    w.bool(true)
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// Removes an entity from the client.
+pub fn play_entity_destroy(v: bloodcraft.versions.Version, entity_id: i32) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(32u64)
+    w.varint(v.play_toClient_entity_destroy)
+    w.varint(1u64)
+    w.varint(entity_id.to_u64())
+    bloodcraft.protocol.frame(w.view())
+}
+
+/// The entity metadata that marks an entity as a player.
+pub fn play_entity_metadata_player(v: bloodcraft.versions.Version, entity_id: i32) -> std.bytes.Bytes {
+    let w = bloodcraft.protocol.Writer.with_capacity(32u64)
+    w.varint(v.play_toClient_entity_metadata)
+    w.varint(entity_id.to_u64())
+    // key 0 = shared_flags, type 0 = byte, value 0
+    w.u8(0u8)
+    w.varint(0u64)
+    w.u8(0u8)
+    w.u8(0xffu8)                        // end of metadata
+    bloodcraft.protocol.frame(w.view())
+}
+
+// ---- tests -----------------------------------------------------------
+
+test "status json carries the motd and counts" {
+    let json = bloodcraft.packets.status_json("Bloodcraft", 0u64, 20u64, 769u64, "1.21.4")
+    assert json.contains("Bloodcraft")
+    assert json.contains("\"protocol\":769")
+    assert json.contains("\"max\":20")
+}
+
+test "a framed packet starts with its own length" {
+    let v = bloodcraft.versions.of(769u64)
+    let p = bloodcraft.packets.play_keep_alive(v, 42i64)
+    let got = bloodcraft.protocol.unframe(p.view_of())
+    assert got is .Some(_)
+    let .Some(pair) = got else { return }
+    assert pair.1 == p.len()
+    let r = bloodcraft.protocol.Reader.new(pair.0)
+    assert r.varint() == v.play_toClient_keep_alive
+    assert r.i64() == 42i64
+}
+
+test "the join packet encodes the overworld spawn" {
+    let v = bloodcraft.versions.of(769u64)
+    let p = bloodcraft.packets.play_login(v, 1i32, 8u64)
+    let got = bloodcraft.protocol.unframe(p.view_of())
+    assert got is .Some(_)
+    let .Some(pair) = got else { return }
+    let r = bloodcraft.protocol.Reader.new(pair.0)
+    assert r.varint() == v.play_toClient_login
+    assert r.i32() == 1i32
+    assert r.bool() == false
+    assert r.varint() == 1u64
+    assert r.str() == "minecraft:overworld"
+}
+
+test "the join packet differs between 1.20.4 and 1.21.4" {
+    let a = bloodcraft.versions.of(765u64)
+    let b = bloodcraft.versions.of(769u64)
+    let pa = bloodcraft.packets.play_login(a, 1i32, 8u64)
+    let pb = bloodcraft.packets.play_login(b, 1i32, 8u64)
+    assert pa.len() != pb.len()
+}
+
+test "the teleport packet differs between 1.21.1 and 1.21.3" {
+    let a = bloodcraft.versions.of(767u64)
+    let b = bloodcraft.versions.of(768u64)
+    let pa = bloodcraft.packets.play_position(a, 1u64, 0.5f64, 62.0f64, 0.5f64, 0.0f32, 0.0f32)
+    let pb = bloodcraft.packets.play_position(b, 1u64, 0.5f64, 62.0f64, 0.5f64, 0.0f32, 0.0f32)
+    assert pa.len() != pb.len()
+}
+
+test "the spawn position packet differs between 1.21.8 and 1.21.9" {
+    let a = bloodcraft.versions.of(772u64)
+    let b = bloodcraft.versions.of(773u64)
+    let pa = bloodcraft.packets.play_spawn_position(a, 0i64, 62i64, 0i64, 0.0f32)
+    let pb = bloodcraft.packets.play_spawn_position(b, 0i64, 62i64, 0i64, 0.0f32)
+    assert pa.len() != pb.len()
+}
+
+test "an item slot encodes differently on 1.20.4 and 1.21.4" {
+    let a = bloodcraft.versions.of(765u64)
+    let b = bloodcraft.versions.of(769u64)
+    let pa = bloodcraft.packets.play_set_inventory_slot(a, 36u64, a.item_stone, 64u64)
+    let pb = bloodcraft.packets.play_set_inventory_slot(b, 36u64, b.item_stone, 64u64)
+    assert pa.len() != pb.len()
+    assert pa.len() > 0u64
+    assert pb.len() > 0u64
+}
+
+test "an empty slot is shorter than a filled one" {
+    let v = bloodcraft.versions.of(769u64)
+    let empty = bloodcraft.packets.play_set_inventory_slot(v, 36u64, 0u64, 0u64)
+    let full = bloodcraft.packets.play_set_inventory_slot(v, 36u64, v.item_stone, 64u64)
+    assert empty.len() < full.len()
+}

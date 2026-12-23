@@ -1,0 +1,150 @@
+namespace bloodcraft.compress
+
+// Minecraft's packet compression: after login the server sends a compress
+// packet with a threshold, and every packet at or above it is zlib-deflated.
+//
+// Wire shape after compression is enabled:
+//   packet length (varint) | data length (varint) | data
+// where data length 0 means the payload is uncompressed, and otherwise the
+// payload is zlib-compressed and data length is its uncompressed size.
+
+/// Compresses one framed packet for a connection whose threshold is `threshold`.
+/// `framed` is the packet as built (varint length + payload). Returns the bytes
+/// to put on the wire.
+pub fn wrap(framed: [u8], threshold: u64) -> Vec<u8> {
+    let payload = strip_length(framed)
+    if payload.len() < threshold {
+        // Uncompressed: length of the (data length 0 + payload) body.
+        let out = Vec.with_capacity(payload.len() + 8u64)
+        push_varint(mut out, payload.len() + 1u64)
+        push_varint(mut out, 0u64)
+        for i in 0..payload.len() { out.push(payload[i]) }
+        return out
+    }
+    let packed = std.compress.deflate.deflate_zlib(payload)
+    let out = Vec.with_capacity(packed.len() + 12u64)
+    let body_len = varint_len(payload.len()) + packed.len()
+    push_varint(mut out, body_len)
+    push_varint(mut out, payload.len())
+    for i in 0..packed.len() { out.push(packed[i]) }
+    out
+}
+
+/// Reverses `wrap` for a packet received from a client: the payload after the
+/// outer length is a data length (0 = uncompressed) and the data.
+pub fn unwrap(move body: Vec<u8>) -> Vec<u8> {
+    let total = body.len()
+    let r = bloodcraft.protocol.Reader.new(move body)
+    let data_len = r.varint()
+    if data_len == 0u64 {
+        // Uncompressed: the rest is the packet payload.
+        let out = Vec.with_capacity(total)
+        for i in r.pos()..total { out.push(r.byte_at(i)) }
+        return out
+    }
+    let rest = Vec.with_capacity(total - r.pos())
+    for i in r.pos()..total { rest.push(r.byte_at(i)) }
+    let inflated = try {
+        std.compress.deflate.inflate_zlib(rest, std.compress.deflate.Options {})?
+    } catch {
+        // A corrupt or truncated payload decodes to nothing; the caller treats
+        // an empty payload as a no-op packet rather than crashing the server.
+        std.compress.deflate.Error.Malformed => Vec.new(),
+        std.compress.deflate.Error.Truncated => Vec.new(),
+        std.compress.deflate.Error.OutputTooLarge => Vec.new(),
+        std.compress.deflate.Error.ChecksumMismatch => Vec.new(),
+        std.compress.deflate.Error.BlockLimit => Vec.new(),
+        std.compress.deflate.Error.UnsupportedDictionary => Vec.new(),
+    }
+    inflated
+}
+
+/// The packet payload without its length prefix.
+fn strip_length(framed: [u8]) -> Vec<u8> {
+    let at: u64 = 0u64
+    let shift: u64 = 0u64
+    let done = false
+    let start = loop (i: u64 = 0u64, s: u64 = 0u64) {
+        if i >= framed.len() { break i }
+        let b = framed[i]
+        if (b & 0x80u8) == 0u8 { break i + 1u64 }
+        continue(i + 1u64, s + 7u64)
+    }
+    let _ = done
+    let _ = at
+    let _ = shift
+    let out = Vec.with_capacity(framed.len() - start)
+    for i in start..framed.len() { out.push(framed[i]) }
+    out
+}
+
+/// How many bytes a varint of `value` takes.
+pub fn varint_len(value: u64) -> u64 {
+    loop (v: u64 = value, n: u64 = 1u64) {
+        if v < 128u64 { break n }
+        continue(v >> 7u64, n + 1u64)
+    }
+}
+
+fn push_varint(mut out: Vec<u8>, value: u64) {
+    loop (v: u64 = value) {
+        let low = v & 0x7fu64
+        let rest = v >> 7u64
+        if rest == 0u64 {
+            out.push(low.to_u8())
+            break
+        }
+        out.push((low | 0x80u64).to_u8())
+        continue(rest)
+    }
+}
+
+test "a small packet stays uncompressed with a zero data length" {
+    let w = bloodcraft.protocol.Writer.with_capacity(32u64)
+    w.varint(0x00u64)
+    w.str("hi")
+    let framed = bloodcraft.protocol.frame(w.view())
+    let out = bloodcraft.compress.wrap(framed.view_of(), 256u64)
+    // length, data length 0, then the payload
+    assert out[1] == 0u8
+    assert out.len() == framed.len() + 1u64
+}
+
+test "a large packet is compressed and keeps its uncompressed size" {
+    let w = bloodcraft.protocol.Writer.with_capacity(2048u64)
+    w.varint(0x00u64)
+    for _ in 0..500u64 { w.str("bloodcraft") }
+    let framed = bloodcraft.protocol.frame(w.view())
+    let out = bloodcraft.compress.wrap(framed.view_of(), 256u64)
+    // The compressed body must be smaller than the original payload.
+    assert out.len() < framed.len()
+    // The data length varint after the outer length is the uncompressed size.
+    let r = bloodcraft.protocol.Reader.new(out)
+    let _outer = r.varint()
+    let inner = r.varint()
+    assert inner > 256u64
+}
+
+test "varint_len matches the encoded size" {
+    assert bloodcraft.compress.varint_len(0u64) == 1u64
+    assert bloodcraft.compress.varint_len(127u64) == 1u64
+    assert bloodcraft.compress.varint_len(128u64) == 2u64
+    assert bloodcraft.compress.varint_len(16384u64) == 3u64
+}
+
+test "unwrap reverses wrap for a compressed packet" {
+    let w = bloodcraft.protocol.Writer.with_capacity(2048u64)
+    w.varint(0x00u64)
+    for _ in 0..500u64 { w.str("bloodcraft") }
+    let framed = bloodcraft.protocol.frame(w.view())
+    let wrapped = bloodcraft.compress.wrap(framed.view_of(), 256u64)
+    // Strip the outer length the way unframe does, then unwrap the body.
+    let r = bloodcraft.protocol.Reader.new(wrapped.clone())
+    let outer = r.varint()
+    let body = Vec.with_capacity(outer)
+    for i in r.pos()..wrapped.len() { body.push(wrapped[i]) }
+    let back = bloodcraft.compress.unwrap(move body)
+    // The payload is the framed packet without its length prefix.
+    let payload_len = w.len()
+    assert back.len() == payload_len
+}

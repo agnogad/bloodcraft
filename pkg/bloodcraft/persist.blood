@@ -1,0 +1,148 @@
+namespace bloodcraft.persist
+
+// World persistence: the flat world plus every block edit, saved to a small
+// binary file and reloaded on start.
+//
+// File format (little-endian):
+//   magic   "BCW1"          4 bytes
+//   count   u32             number of edits
+//   edits   count * 25      i64 x, i64 y, i64 z, u64 state, u8 flags
+//
+// The world itself is generated, so only the edits need storing. A fresh
+// world with no edits writes a 8-byte file.
+
+pub const MAGIC: [u8; 4] = [0x42u8, 0x43u8, 0x57u8, 0x31u8]   // "BCW1"
+
+/// One saved block edit.
+@derive(Copy)
+pub struct Edit {
+    pub x: i64,
+    pub y: i64,
+    pub z: i64,
+    pub state: u64,
+}
+
+/// Serialises the edits into a byte buffer.
+pub fn encode(edits: Vec<bloodcraft.persist.Edit>) -> Vec<u8> {
+    let out = Vec.with_capacity(8u64 + edits.len() * 33u64)
+    for i in 0..4u64 { out.push(bloodcraft.persist.MAGIC[i]) }
+    push_u32(mut out, edits.len().to_u32())
+    for i in 0..edits.len() {
+        let e = edits[i]
+        push_i64(mut out, e.x)
+        push_i64(mut out, e.y)
+        push_i64(mut out, e.z)
+        push_u64(mut out, e.state)
+        out.push(0u8)
+    }
+    out
+}
+
+fn push_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xffu32).to_u8())
+    out.push(((v >> 8u32) & 0xffu32).to_u8())
+    out.push(((v >> 16u32) & 0xffu32).to_u8())
+    out.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+fn push_u64(mut out: Vec<u8>, v: u64) {
+    for i in 0..8u64 {
+        out.push(((v >> (i * 8u64)) & 0xffu64).to_u8())
+    }
+}
+
+fn push_i64(mut out: Vec<u8>, v: i64) {
+    push_u64(mut out, v.to_u64())
+}
+
+fn read_u32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1u64].to_u32() << 8u32)
+        | (b[at + 2u64].to_u32() << 16u32)
+        | (b[at + 3u64].to_u32() << 24u32)
+}
+
+fn read_u64(b: [u8], at: u64) -> u64 {
+    let acc: u64 = 0u64
+    for i in 0..8u64 {
+        acc |= b[at + i].to_u64() << (i * 8u64)
+    }
+    acc
+}
+
+/// Parses a saved world file. Returns an empty list when the file is missing,
+/// truncated or has the wrong magic.
+pub fn decode(data: Vec<u8>) -> Vec<bloodcraft.persist.Edit> {
+    let out = Vec.with_capacity(64u64)
+    if data.len() < 8u64 { return out }
+    if data[0] != bloodcraft.persist.MAGIC[0] { return out }
+    if data[1] != bloodcraft.persist.MAGIC[1] { return out }
+    if data[2] != bloodcraft.persist.MAGIC[2] { return out }
+    if data[3] != bloodcraft.persist.MAGIC[3] { return out }
+    let count = bloodcraft.persist.read_u32(data.view_of(), 4u64).to_u64()
+    let need = 8u64 + count * 33u64
+    if data.len() < need { return out }
+    for i in 0..count {
+        let at = 8u64 + i * 33u64
+        let x = bloodcraft.persist.read_u64(data.view_of(), at).to_i64()
+        let y = bloodcraft.persist.read_u64(data.view_of(), at + 8u64).to_i64()
+        let z = bloodcraft.persist.read_u64(data.view_of(), at + 16u64).to_i64()
+        let state = bloodcraft.persist.read_u64(data.view_of(), at + 24u64)
+        out.push(bloodcraft.persist.Edit { x, y, z, state })
+    }
+    out
+}
+
+/// Saves the edits to `path`, creating the directory if needed.
+pub fn save(path: str, edits: Vec<bloodcraft.persist.Edit>) -> bool needs { std.sys.Fs } {
+    let bytes = bloodcraft.persist.encode(edits)
+    let ok: bool = try {
+        std.sys.Fs.write(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+/// Loads the edits from `path`. A missing file is an empty world, not an error.
+pub fn load(path: str) -> Vec<bloodcraft.persist.Edit> needs { std.sys.Fs } {
+    let data = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => Vec.new(),
+    }
+    bloodcraft.persist.decode(data)
+}
+
+test "edits round trip through the file format" {
+    let edits = Vec.with_capacity(4u64)
+    edits.push(bloodcraft.persist.Edit { x: 0i64, y: 61i64, z: 0i64, state: 0u64 })
+    edits.push(bloodcraft.persist.Edit { x: 2i64, y: 62i64, z: 2i64, state: 1u64 })
+    edits.push(bloodcraft.persist.Edit { x: -5i64, y: 60i64, z: 7i64, state: 9u64 })
+    let bytes = bloodcraft.persist.encode(edits)
+    let back = bloodcraft.persist.decode(bytes)
+    assert back.len() == 3u64
+    assert back[0].y == 61i64
+    assert back[1].state == 1u64
+    assert back[2].x == -5i64
+    assert back[2].z == 7i64
+}
+
+test "a missing or garbage file decodes to an empty world" {
+    let empty = bloodcraft.persist.decode(Vec.new())
+    assert empty.len() == 0u64
+    let junk = Vec.with_capacity(16u64)
+    for i in 0..16u64 { junk.push(0xffu8) }
+    let none = bloodcraft.persist.decode(junk)
+    assert none.len() == 0u64
+}
+
+test "a truncated file decodes to an empty world" {
+    let edits = Vec.with_capacity(2u64)
+    edits.push(bloodcraft.persist.Edit { x: 0i64, y: 61i64, z: 0i64, state: 0u64 })
+    let bytes = bloodcraft.persist.encode(edits)
+    let cut = bytes.view_of()[0..20u64]
+    let back = bloodcraft.persist.decode(cut.to_vec())
+    assert back.len() == 0u64
+}

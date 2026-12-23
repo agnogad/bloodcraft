@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 520" width="1100" height="520">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b0d12"/><stop offset="1" stop-color="#171019"/>
+    </linearGradient>
+    <linearGradient id="bar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ff3b5c"/><stop offset="1" stop-color="#ff8a5c"/>
+    </linearGradient>
+    <style>
+      .t{fill:#f5f7ff;font:700 24px ui-monospace,SFMono-Regular,Menlo,monospace}
+      .s{fill:#8b93a7;font:400 12px ui-monospace,SFMono-Regular,Menlo,monospace}
+      .l{fill:#cfd5e4;font:600 13px ui-monospace,SFMono-Regular,Menlo,monospace}
+      .v{fill:#ff6b82;font:700 13px ui-monospace,SFMono-Regular,Menlo,monospace}
+      .m{fill:#242b3a}
+    </style>
+  </defs>
+  <rect width="1100" height="520" rx="18" fill="url(#bg)"/>
+  <text x="44" y="52" class="t">Bloodcraft benchmarks</text>
+  <text x="44" y="74" class="s">Linux x86-64 · Blood 0.0.20 · measured on this machine · 1.21.4 client tests</text>
+
+  <!-- panel 1 -->
+  <rect x="44" y="104" width="490" height="370" rx="14" fill="#111520" stroke="#242b3a"/>
+  <text x="68" y="138" class="l">Idle RSS memory (MiB)</text>
+  <rect x="68" y="162" width="400" height="18" rx="9" class="m"/>
+  <rect x="68" y="162" width="35" height="18" rx="9" fill="url(#bar)"/>
+  <text x="478" y="176" class="v">2.5 MiB</text>
+  <text x="68" y="204" class="s">Paper 26.3 reference: ~1.3 GiB</text>
+
+  <text x="68" y="254" class="l">RSS with 2 players (MiB)</text>
+  <rect x="68" y="278" width="400" height="18" rx="9" class="m"/>
+  <rect x="68" y="278" width="56" height="18" rx="9" fill="url(#bar)"/>
+  <text x="478" y="292" class="v">4.0 MiB</text>
+
+  <text x="68" y="340" class="l">Start to listening (ms)</text>
+  <rect x="68" y="364" width="400" height="18" rx="9" class="m"/>
+  <rect x="68" y="364" width="12" height="18" rx="9" fill="url(#bar)"/>
+  <text x="478" y="378" class="v">2.4 ms</text>
+
+  <text x="68" y="426" class="l">Binary size</text>
+  <text x="478" y="426" class="v">1.12 MiB</text>
+
+  <!-- panel 2 -->
+  <rect x="566" y="104" width="490" height="370" rx="14" fill="#111520" stroke="#242b3a"/>
+  <text x="590" y="138" class="l">Verification matrix</text>
+  <text x="590" y="172" class="s">Protocol versions</text>
+  <text x="980" y="172" class="v">11 / 11 PASS</text>
+  <text x="590" y="208" class="s">Unit tests</text>
+  <text x="980" y="208" class="v">52 / 52 PASS</text>
+  <text x="590" y="244" class="s">Play / chat / dig / place</text>
+  <text x="980" y="244" class="v">PASS</text>
+  <text x="590" y="280" class="s">Chunk streaming</text>
+  <text x="980" y="280" class="v">25 → 35 chunks</text>
+  <text x="590" y="316" class="s">World persistence</text>
+  <text x="980" y="316" class="v">PASS</text>
+  <text x="590" y="352" class="s">Gameplay features</text>
+  <text x="980" y="352" class="v">PASS</text>
+  <text x="590" y="388" class="s">Idle CPU</text>
+  <text x="980" y="388" class="v">~0.0 %</text>
+  <text x="590" y="424" class="s">GC pauses</text>
+  <text x="980" y="424" class="v">none (no GC)</text>
+</svg>

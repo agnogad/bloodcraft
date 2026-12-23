@@ -1,0 +1,8 @@
+Package {
+    name: "bloodcraft_server"
+    version: "0.1.0"
+    entry: "bloodcraft_server.main"
+    deps: [
+        Dep { name: "bloodcraft", source: .Path { path: "../pkg/bloodcraft" } }
+    ]
+}

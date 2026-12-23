@@ -1,0 +1,235 @@
+namespace bloodcraft.gameplay
+
+// Gameplay systems that do not need the network: inventory stacks, crafting
+// and smelting recipes, redstone power rules, and crop growth rules.
+
+/// An inventory stack: item id (0 = empty) and count.
+@derive(Copy)
+pub struct Stack {
+    pub item: u64,
+    pub count: u64,
+}
+
+pub fn empty_inventory() -> Vec<Stack> {
+    let out = Vec.with_capacity(41u64)
+    for _ in 0..41u64 { out.push(Stack { item: 0u64, count: 0u64 }) }
+    out
+}
+
+pub fn Stack.is_empty(s: Stack) -> bool { s.item == 0u64 || s.count == 0u64 }
+
+/// Adds `n` of `item` to the first matching or empty slot. Returns leftover.
+/// Uses the real player slots: 36..40 hotbar first, then main 9..35.
+pub fn add_item(mut inv: Vec<Stack>, item: u64, n: u64) -> u64 {
+    let left = n
+    for i in 9u64..41u64 {
+        if left == 0u64 { break }
+        if inv[i].item == item && inv[i].count > 0u64 && inv[i].count < 64u64 {
+            let can = 64u64 - inv[i].count
+            let put = if left < can { left } else { can }
+            inv[i].count += put
+            left -= put
+        }
+    }
+    for i in 36u64..41u64 {
+        if left == 0u64 { break }
+        if inv[i].count == 0u64 || inv[i].item == 0u64 {
+            let put = if left < 64u64 { left } else { 64u64 }
+            inv[i] = Stack { item, count: put }
+            left -= put
+        }
+    }
+    for i in 9u64..36u64 {
+        if left == 0u64 { break }
+        if inv[i].count == 0u64 || inv[i].item == 0u64 {
+            let put = if left < 64u64 { left } else { 64u64 }
+            inv[i] = Stack { item, count: put }
+            left -= put
+        }
+    }
+    left
+}
+
+/// Removes `n` of `item`; returns false and changes nothing when short.
+pub fn remove_item(mut inv: Vec<Stack>, item: u64, n: u64) -> bool {
+    let have = count_item(inv, item)
+    if have < n { return false }
+    let left = n
+    let mut_left = left
+    for i in 0..inv.len() {
+        if mut_left == 0u64 { break }
+        if inv[i].item == item && inv[i].count > 0u64 {
+            let take = if inv[i].count < mut_left { inv[i].count } else { mut_left }
+            inv[i].count -= take
+            if inv[i].count == 0u64 { inv[i].item = 0u64 }
+            mut_left -= take
+        }
+    }
+    true
+}
+
+pub fn count_item(inv: Vec<Stack>, item: u64) -> u64 {
+    let n = 0u64
+    for i in 0..inv.len() {
+        if inv[i].item == item { n += inv[i].count }
+    }
+    n
+}
+
+/// The result item and count for a recipe name, or item 0 when unknown.
+/// `craft` also consumes the ingredients.
+pub fn craft(mut inv: Vec<Stack>, v: bloodcraft.versions.Version, recipe: str) -> Stack {
+    if recipe == "planks" {
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_oak_log, 1u64) { return Stack { item: 0u64, count: 0u64 } }
+        return Stack { item: v.item_oak_planks, count: 4u64 }
+    }
+    if recipe == "stick" {
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_oak_planks, 2u64) { return Stack { item: 0u64, count: 0u64 } }
+        return Stack { item: v.item_stick, count: 4u64 }
+    }
+    if recipe == "crafting_table" {
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_oak_planks, 4u64) { return Stack { item: 0u64, count: 0u64 } }
+        return Stack { item: v.item_crafting_table, count: 1u64 }
+    }
+    if recipe == "torch" {
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_coal, 1u64) { return Stack { item: 0u64, count: 0u64 } }
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_stick, 1u64) { return Stack { item: 0u64, count: 0u64 } }
+        return Stack { item: v.item_torch, count: 4u64 }
+    }
+    if recipe == "wooden_pickaxe" {
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_oak_planks, 3u64) { return Stack { item: 0u64, count: 0u64 } }
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_stick, 2u64) { return Stack { item: 0u64, count: 0u64 } }
+        return Stack { item: v.item_wooden_pickaxe, count: 1u64 }
+    }
+    if recipe == "wooden_sword" {
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_oak_planks, 2u64) { return Stack { item: 0u64, count: 0u64 } }
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_stick, 1u64) { return Stack { item: 0u64, count: 0u64 } }
+        return Stack { item: v.item_wooden_sword, count: 1u64 }
+    }
+    if recipe == "wooden_axe" {
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_oak_planks, 3u64) { return Stack { item: 0u64, count: 0u64 } }
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_stick, 2u64) { return Stack { item: 0u64, count: 0u64 } }
+        return Stack { item: v.item_wooden_axe, count: 1u64 }
+    }
+    if recipe == "bread" {
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_wheat, 3u64) { return Stack { item: 0u64, count: 0u64 } }
+        return Stack { item: v.item_bread, count: 1u64 }
+    }
+    if recipe == "iron_sword" {
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_iron_ingot, 2u64) { return Stack { item: 0u64, count: 0u64 } }
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_stick, 1u64) { return Stack { item: 0u64, count: 0u64 } }
+        return Stack { item: v.item_iron_sword, count: 1u64 }
+    }
+    if recipe == "iron_pickaxe" {
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_iron_ingot, 3u64) { return Stack { item: 0u64, count: 0u64 } }
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_stick, 2u64) { return Stack { item: 0u64, count: 0u64 } }
+        return Stack { item: v.item_iron_pickaxe, count: 1u64 }
+    }
+    if recipe == "bow" {
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_string, 3u64) { return Stack { item: 0u64, count: 0u64 } }
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_stick, 3u64) { return Stack { item: 0u64, count: 0u64 } }
+        return Stack { item: v.item_bow, count: 1u64 }
+    }
+    Stack { item: 0u64, count: 0u64 }
+}
+
+/// Smelts one item in a furnace. Returns the output or item 0.
+pub fn smelt(in: u64, v: bloodcraft.versions.Version) -> u64 {
+    if in == v.item_raw_iron { return v.item_iron_ingot }
+    if in == v.item_sand { return v.item_glass }
+    if in == v.item_oak_log { return v.item_coal }
+    if in == v.item_cobblestone { return v.item_stone }
+    0u64
+}
+
+/// What a broken block drops as an item id, or 0 for nothing.
+pub fn block_drop(state: u64, v: bloodcraft.versions.Version) -> u64 {
+    if state == v.block_stone || state == v.block_cobblestone { return v.item_cobblestone }
+    if state == v.block_grass_block || state == v.block_dirt { return v.item_dirt }
+    if state == v.block_sand { return v.item_stone }
+    if state == v.block_oak_log { return v.item_oak_log }
+    if state == v.block_oak_leaves { return v.item_apple }
+    if state == v.block_coal_ore { return v.item_coal }
+    if state == v.block_iron_ore { return v.item_raw_iron }
+    if state == v.block_oak_planks { return v.item_oak_planks }
+    if state == v.block_crafting_table { return v.item_crafting_table }
+    if state == v.block_chest { return v.item_chest }
+    if state == v.block_furnace { return v.item_furnace }
+    if state == v.block_torch { return v.item_torch }
+    if state == v.block_redstone_block { return v.item_redstone_block }
+    if state == v.block_redstone_lamp || state == v.block_redstone_lamp_lit { return v.item_redstone_lamp }
+    if state == v.block_redstone_torch { return v.item_redstone_torch }
+    if state == v.block_lever { return v.item_lever }
+    if state == v.block_glass { return v.item_glass }
+    if state == v.block_wheat || state == v.block_wheat_ripe { return v.item_wheat_seeds }
+    0u64
+}
+
+/// Whether a block state is a redstone power source.
+pub fn is_power_source(state: u64, v: bloodcraft.versions.Version) -> bool {
+    state == v.block_redstone_block || state == v.block_redstone_torch || state == v.block_lever_on
+}
+
+/// Whether a block state is a redstone lamp.
+pub fn is_lamp(state: u64, v: bloodcraft.versions.Version) -> bool {
+    state == v.block_redstone_lamp || state == v.block_redstone_lamp_lit
+}
+
+/// The powered state of a lamp.
+pub fn powered_lamp(powered: bool, v: bloodcraft.versions.Version) -> u64 {
+    if powered { v.block_redstone_lamp_lit } else { v.block_redstone_lamp }
+}
+
+/// Crop age 0..7 to a block state.
+pub fn crop_state(age: u64, v: bloodcraft.versions.Version) -> u64 {
+    if age >= 7u64 { v.block_wheat_ripe } else { v.block_wheat }
+}
+
+/// Whether a block can be planted on.
+pub fn can_plant(state: u64, v: bloodcraft.versions.Version) -> bool {
+    state == v.block_farmland || state == v.block_dirt || state == v.block_grass_block
+}
+
+test "inventory stacks and counts" {
+    let inv = bloodcraft.gameplay.empty_inventory()
+    let left = bloodcraft.gameplay.add_item(mut inv, 5u64, 70u64)
+    assert left == 0u64
+    assert bloodcraft.gameplay.count_item(inv, 5u64) == 70u64
+    assert bloodcraft.gameplay.remove_item(mut inv, 5u64, 70u64)
+    assert bloodcraft.gameplay.count_item(inv, 5u64) == 0u64
+    assert !bloodcraft.gameplay.remove_item(mut inv, 5u64, 1u64)
+}
+
+test "crafting consumes ingredients" {
+    let v = bloodcraft.versions.of(769u64)
+    let inv = bloodcraft.gameplay.empty_inventory()
+    bloodcraft.gameplay.add_item(mut inv, v.item_oak_log, 1u64)
+    let out = bloodcraft.gameplay.craft(mut inv, v, "planks")
+    assert out.item == v.item_oak_planks
+    assert out.count == 4u64
+    bloodcraft.gameplay.add_item(mut inv, out.item, out.count)
+    assert bloodcraft.gameplay.count_item(inv, v.item_oak_log) == 0u64
+    let stick = bloodcraft.gameplay.craft(mut inv, v, "stick")
+    assert stick.item == v.item_stick && stick.count == 4u64
+    let missing = bloodcraft.gameplay.craft(mut inv, v, "diamond_sword")
+    assert missing.item == 0u64
+}
+
+test "smelting maps ores and sand" {
+    let v = bloodcraft.versions.of(769u64)
+    assert bloodcraft.gameplay.smelt(v.item_raw_iron, v) == v.item_iron_ingot
+    assert bloodcraft.gameplay.smelt(v.item_sand, v) == v.item_glass
+}
+
+test "redstone lamps light near a power source" {
+    let v = bloodcraft.versions.of(769u64)
+    assert bloodcraft.gameplay.is_power_source(v.block_redstone_block, v)
+    assert bloodcraft.gameplay.is_lamp(v.block_redstone_lamp, v)
+    assert bloodcraft.gameplay.powered_lamp(true, v) == v.block_redstone_lamp_lit
+}
+
+test "crops ripen with age" {
+    let v = bloodcraft.versions.of(769u64)
+    assert bloodcraft.gameplay.crop_state(0u64, v) == v.block_wheat
+    assert bloodcraft.gameplay.crop_state(7u64, v) == v.block_wheat_ripe
+}

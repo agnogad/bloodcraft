@@ -1,0 +1,937 @@
+namespace bloodcraft.conn
+
+// Per-connection state machine for Minecraft 1.20.4 through 26.1.
+//
+// The socket layer feeds bytes in; this turns them into packets and appends
+// the replies to an outbox the socket layer drains. No I/O here, so the whole
+// handshake and play loop can be tested without a network.
+
+@derive(Copy)
+pub enum State { Handshaking, Status, Login, Configuration, Play }
+
+/// A block edit the client asked for, to be applied to the world.
+@derive(Copy)
+pub struct BlockEdit {
+    pub x: i64,
+    pub y: i64,
+    pub z: i64,
+    pub state: u64,
+}
+
+pub struct Conn {
+    state: State = .Handshaking,
+    inbox: std.bytes.Bytes,
+    outbox: std.bytes.Bytes,
+    username: str = "",
+    uuid_hi: u64 = 0u64,
+    uuid_lo: u64 = 0u64,
+    entity_id: i32 = 1i32,
+    protocol: u64 = 0u64,
+    version: bloodcraft.versions.Version = bloodcraft.versions.newest(),
+    closed: bool = false,
+    /// Set when the client acknowledged login: the server sends the registry next.
+    needs_registry: bool = false,
+    /// Set when the client finished configuration: the server sends the join burst.
+    needs_join: bool = false,
+    /// Chat lines this connection produced, for the server to broadcast.
+    chat_out: Vec<str> = Vec.new(),
+    /// The client's reported view distance.
+    view_distance: u64 = 8u64,
+    /// The player's position, updated from movement packets.
+    x: f64 = 0.5f64,
+    y: f64 = 62.0f64,
+    z: f64 = 0.5f64,
+    yaw: f32 = 0.0f32,
+    pitch: f32 = 0.0f32,
+    /// Block edits this connection asked for.
+    edits: Vec<BlockEdit> = Vec.new(),
+    /// The hotbar slot the client selected.
+    held_slot: u8 = 0u8,
+    /// The last teleport id sent, so teleport_confirm can be matched.
+    last_teleport: u64 = 0u64,
+    /// Set when the client asked to respawn.
+    wants_respawn: bool = false,
+    /// Set when the client sent a keep-alive reply.
+    keep_alive_ok: bool = true,
+    /// The player's gamemode: 0 survival, 1 creative.
+    gamemode: u8 = 0u8,
+    /// The dimension the player is in: 0 overworld, 2 the_end, 3 the_nether.
+    dimension: u64 = 0u64,
+    /// The dimension's registry name.
+    dimension_name: str = "minecraft:overworld",
+    /// Compression threshold, 0 when compression is off.
+    threshold: u64 = 0u64,
+    /// Set when the client should be told to enable compression.
+    needs_compress: bool = false,
+    /// The chunk the player is standing in, to detect a move to a new one.
+    chunk_x: i64 = 0i64,
+    chunk_z: i64 = 0i64,
+    /// Set when the player moved into a new chunk.
+    moved_chunk: bool = false,
+    /// Set when the player's position or look changed since the last broadcast.
+    moved: bool = false,
+    /// Entity id the player just attacked, 0 when none.
+    attacked: i32 = 0i32,
+    /// Player health, food and death state.
+    hp: f64 = 20.0f64,
+    max_hp: f64 = 20.0f64,
+    food: u64 = 20u64,
+    dead: bool = false,
+    /// Player inventory (41 slots, 9..40 used).
+    inv: Vec<bloodcraft.gameplay.Stack> = Vec.new(),
+    /// Statistics for the statistics screen and /stats.
+    blocks_mined: u64 = 0u64,
+    blocks_placed: u64 = 0u64,
+    mobs_killed: u64 = 0u64,
+    deaths: u64 = 0u64,
+    crafted: u64 = 0u64,
+    /// Currently open container window and its block position.
+    window_id: u64 = 0u64,
+    window_pos: i64 = 0i64,
+    /// Clientbound container requests the server has to answer.
+    opens: Vec<i64> = Vec.new(),
+    /// Items the client moved in a container window.
+    clicks: Vec<(u64, i64, i64)> = Vec.new(),
+    /// Online-mode / encryption handshake state.
+    awaiting_encryption: bool = false,
+    pubkey: Vec<u8> = Vec.new(),
+    verify_secret: Vec<u8> = Vec.new(),
+    enc_on: bool = false,
+    enc_key: Vec<u8> = Vec.new(),
+    enc_rounds: Vec<u8> = Vec.new(),
+    enc_in: Vec<u8> = Vec.new(),
+    enc_out: Vec<u8> = Vec.new(),
+    online_mode: bool = false,
+    wants_virtual_chest: bool = false,
+    needs_encryption_begin: bool = false,
+    needs_verify: bool = false,
+    enc_secret_raw: Vec<u8> = Vec.new(),
+    enc_token_raw: Vec<u8> = Vec.new(),
+}
+
+pub fn Conn.new(entity_id: i32) -> Conn {
+    Conn {
+        inbox: std.bytes.Bytes.with_capacity(4096),
+        outbox: std.bytes.Bytes.with_capacity(8192),
+        entity_id,
+        inv: bloodcraft.gameplay.empty_inventory(),
+    }
+}
+
+/// Appends a framed packet to the outbox, compressing it when the connection
+/// has a threshold set.
+pub fn Conn.send(mut c: Conn, packet: std.bytes.Bytes) {
+    if c.enc_on {
+        let bytes = bloodcraft.online.cfb8_encrypt(packet.view_of(), c.enc_rounds.view_of(), mut c.enc_out)
+        bloodcraft.conn.send_framed_or_raw(mut c, bytes.view_of())
+    } else {
+        bloodcraft.conn.send_framed_or_raw(mut c, packet.view_of())
+    }
+}
+
+fn send_framed_or_raw(mut c: Conn, raw: [u8]) {
+    if c.threshold > 0u64 {
+        let wrapped = bloodcraft.compress.wrap(raw, c.threshold)
+        for i in 0..wrapped.len() { c.outbox.push_byte(wrapped[i]) }
+    } else {
+        c.outbox.push_bytes(raw)
+    }
+}
+
+/// Appends an already-framed packet (the registry blobs) to the outbox.
+pub fn Conn.send_bytes(mut c: Conn, packet: Vec<u8>) {
+    if c.enc_on {
+        let bytes = bloodcraft.online.cfb8_encrypt(packet.view_of(), c.enc_rounds.view_of(), mut c.enc_out)
+        bloodcraft.conn.send_framed_or_raw(mut c, bytes.view_of())
+    } else {
+        bloodcraft.conn.send_framed_or_raw(mut c, packet.view_of())
+    }
+}
+
+/// Decrypts raw socket bytes and appends them to the inbox.
+pub fn Conn.feed_raw(mut c: Conn, data: [u8]) {
+    if c.enc_on {
+        let plain = bloodcraft.online.cfb8_decrypt(data, c.enc_rounds.view_of(), mut c.enc_in)
+        c.inbox.push_bytes(plain.view_of())
+    } else {
+        c.inbox.push_bytes(data)
+    }
+}
+
+/// Handles one unframed packet payload. The socket layer calls this directly
+/// so it can react between packets.
+pub fn Conn.on_packet(mut c: Conn, move payload: Vec<u8>) {
+    bloodcraft.conn.handle(mut c, move payload)
+}
+
+/// Feeds raw socket bytes in and handles every whole packet they complete.
+pub fn Conn.on_bytes(mut c: Conn, data: [u8]) {
+    c.feed_raw(data)
+    loop {
+        let got = bloodcraft.protocol.unframe(c.inbox.view_of())
+        let .Some(pair) = got else { break }
+        c.inbox.consume(pair.1)
+        let payload = if c.threshold > 0u64 {
+            bloodcraft.compress.unwrap(pair.0)
+        } else {
+            pair.0
+        }
+        bloodcraft.conn.handle(mut c, move payload)
+        if c.closed { break }
+    }
+}
+
+fn uuid_halves(b: Vec<u8>) -> (u64, u64) {
+    let hi: u64 = 0u64
+    let lo: u64 = 0u64
+    for i in 0..8u64 {
+        hi = (hi << 8u64) | b[i].to_u64()
+    }
+    for i in 0..8u64 {
+        lo = (lo << 8u64) | b[8u64 + i].to_u64()
+    }
+    (hi, lo)
+}
+
+fn handle(mut c: Conn, move payload: Vec<u8>) {
+    let r = bloodcraft.protocol.Reader.new(move payload)
+    let id = r.varint()
+    let st = c.state
+    match st {
+        State.Handshaking => bloodcraft.conn.on_handshake(mut c, mut r, id),
+        State.Status => bloodcraft.conn.on_status(mut c, mut r, id),
+        State.Login => bloodcraft.conn.on_login(mut c, mut r, id),
+        State.Configuration => bloodcraft.conn.on_configuration(mut c, mut r, id),
+        State.Play => bloodcraft.conn.on_play(mut c, mut r, id),
+    }
+}
+
+fn on_handshake(mut c: Conn, mut r: bloodcraft.protocol.Reader, id: u64) {
+    if id == 0x00u64 {
+        c.protocol = r.varint()
+        let _addr = r.str()
+        let _port = r.u16()
+        let next = r.varint()
+        c.version = bloodcraft.versions.of(c.protocol)
+        c.state = if next == 1u64 { .Status } else { .Login }
+    } else if id == 0xfeu64 {
+        // Legacy ping: not supported, close.
+        c.closed = true
+    }
+}
+
+fn on_status(mut c: Conn, mut r: bloodcraft.protocol.Reader, id: u64) {
+    let v = c.version
+    if id == 0x00u64 {
+        let json = bloodcraft.packets.status_json("Bloodcraft", 0u64, 20u64, v.protocol, v.name)
+        c.send(bloodcraft.packets.status_response(v, json))
+    } else if id == 0x01u64 {
+        let payload = r.i64()
+        c.send(bloodcraft.packets.status_pong(v, payload))
+        c.closed = true
+    }
+}
+
+fn on_login(mut c: Conn, mut r: bloodcraft.protocol.Reader, id: u64) {
+    let v = c.version
+    if id == 0x00u64 {
+        c.username = r.str()
+        let raw = r.bytes(16u64)
+        let (hi, lo) = bloodcraft.conn.uuid_halves(raw)
+        c.uuid_hi = hi
+        c.uuid_lo = lo
+        if c.online_mode {
+            if !c.awaiting_encryption {
+                c.needs_encryption_begin = true
+                return
+            }
+        }
+        c.send(bloodcraft.packets.login_compress(v, 256u64))
+        c.threshold = 256u64
+        c.send(bloodcraft.packets.login_success(v, hi, lo, c.username))
+    } else if id == 0x01u64 {
+        if !c.online_mode || !c.awaiting_encryption {
+            c.send(bloodcraft.packets.login_disconnect(v, "Unexpected encryption response"))
+            c.closed = true
+            return
+        }
+        let n_sec = r.varint()
+        c.enc_secret_raw = r.bytes(n_sec)
+        let n_tok = r.varint()
+        c.enc_token_raw = r.bytes(n_tok)
+        c.needs_verify = true
+    } else if id == 0x03u64 {
+        c.state = .Configuration
+        c.needs_registry = true
+    }
+}
+
+fn on_configuration(mut c: Conn, mut r: bloodcraft.protocol.Reader, id: u64) {
+    let v = c.version
+    if id == v.configuration_toServer_finish_configuration {
+        // finish_configuration: the client is ready for play.
+        c.state = .Play
+        c.needs_join = true
+    } else if id == v.configuration_toServer_settings {
+        // client settings
+        let _locale = r.str()
+        let vd = r.u8()
+        if vd > 0u8 { c.view_distance = vd.to_u64() }
+    } else if id == v.configuration_toServer_keep_alive {
+        // keep_alive from client: ignore
+    } else if id == v.configuration_toServer_select_known_packs {
+        // select_known_packs: ignore
+    }
+}
+
+fn on_play(mut c: Conn, mut r: bloodcraft.protocol.Reader, id: u64) {
+    let v = c.version
+    if id == v.play_toServer_chat_message {
+        let message = r.str()
+        if message.starts_with("/") {
+            // A vanilla client sends commands on chat_command, but a client that
+            // types "/list" into the chat box can arrive here with the slash.
+            let cmd = message[1u64..message.len()]
+            bloodcraft.conn.run_command(mut c, cmd)
+        } else if !message.is_empty() {
+            c.chat_out.push("<${c.username}> $message")
+        }
+    } else if id == v.play_toServer_chat_command {
+        let cmd = r.str()
+        bloodcraft.conn.run_command(mut c, cmd)
+    } else if id == v.play_toServer_chat_command_signed {
+        let cmd = r.str()
+        bloodcraft.conn.run_command(mut c, cmd)
+    } else if id == v.play_toServer_settings {
+        let _locale = r.str()
+        let vd = r.u8()
+        if vd > 0u8 { c.view_distance = vd.to_u64() }
+    } else if id == v.play_toServer_teleport_confirm {
+        let tid = r.varint()
+        if tid == c.last_teleport { c.keep_alive_ok = true }
+    } else if id == v.play_toServer_keep_alive {
+        let _id = r.i64()
+        c.keep_alive_ok = true
+    } else if id == v.play_toServer_position {
+        let old_y = c.y
+        c.x = r.f64()
+        c.y = r.f64()
+        c.z = r.f64()
+        c.moved = true
+        bloodcraft.conn.note_chunk(mut c)
+        bloodcraft.conn.fall_and_void(mut c, old_y)
+    } else if id == v.play_toServer_position_look {
+        let old_y = c.y
+        c.x = r.f64()
+        c.y = r.f64()
+        c.z = r.f64()
+        c.yaw = r.f32()
+        c.pitch = r.f32()
+        c.moved = true
+        bloodcraft.conn.note_chunk(mut c)
+        bloodcraft.conn.fall_and_void(mut c, old_y)
+    } else if id == v.play_toServer_look {
+        c.yaw = r.f32()
+        c.pitch = r.f32()
+        c.moved = true
+    } else if id == v.play_toServer_flying {
+        let _on_ground = r.bool()
+    } else if id == v.play_toServer_held_item_slot {
+        if bloodcraft.versions.held_item_varint(v) {
+            c.held_slot = r.varint().to_u8()
+        } else {
+            c.held_slot = r.u16().to_u8()
+        }
+    } else if id == v.play_toServer_block_dig {
+        bloodcraft.conn.on_block_dig(mut c, mut r)
+    } else if id == v.play_toServer_block_place {
+        bloodcraft.conn.on_block_place(mut c, mut r)
+    } else if id == v.play_toServer_use_item {
+        // use_item: hand + sequence, nothing to do yet
+    } else if id == v.play_toServer_client_command {
+        let action = r.varint()
+        if action == 0u64 { c.wants_respawn = true }
+    } else if id == v.play_toServer_window_click {
+        let window = r.varint()
+        let _state = r.varint()
+        let slot = r.u16().to_i16()
+        let _button = r.u8()
+        let _mode = r.varint()
+        c.clicks.push((window, slot.to_i64(), 0i64))
+    } else if id == v.play_toServer_close_window {
+        let window = r.varint()
+        if c.window_id == window { c.window_id = 0u64 }
+    } else if id == v.play_toServer_craft_recipe_request {
+        let _window = r.varint()
+        let recipe = r.varint()
+        bloodcraft.conn.craft_recipe(mut c, recipe)
+    } else if id == v.play_toServer_set_creative_slot {
+        let slot = r.u16().to_i16()
+        let _state = r.varint()
+        if slot >= 9i16 && slot <= 40i16 {
+            // The slot payload varies by version; read it the same way write_slot does.
+            let item = if v.protocol < 766u64 {
+                if r.bool() { let id = r.varint(); let _cnt = r.u8(); let _nbt = r.u8(); id } else { 0u64 }
+            } else {
+                let count = r.varint()
+                if count > 0u64 {
+                    let id = r.varint()
+                    let _added = r.varint()
+                    let _removed = r.varint()
+                    id
+                } else { 0u64 }
+            }
+            c.inv[slot.to_u64()] = bloodcraft.gameplay.Stack { item, count: if item == 0u64 { 0u64 } else { 1u64 } }
+        }
+    } else if id == v.play_toServer_use_entity {
+        // Attack (mouse 1) or interact (mouse 0 / 2) with an entity.
+        let target = r.varint().to_i32()
+        let mouse = r.varint()
+        if mouse == 1u64 { c.attacked = target }
+    } else if id == v.play_toServer_arm_animation {
+        // swing arm: ignore
+    } else if id == v.play_toServer_player_input {
+        // player input bitfield: ignore
+    } else if id == v.play_toServer_chunk_batch_received {
+        // chunk batch ack: ignore
+    } else if id == v.play_toServer_configuration_acknowledged {
+        // configuration ack: ignore
+    }
+}
+
+/// Records the chunk the player is in and flags a move across a boundary.
+fn note_chunk(mut c: Conn) {
+    let cx = floor_div16(c.x)
+    let cz = floor_div16(c.z)
+    if cx != c.chunk_x || cz != c.chunk_z {
+        c.chunk_x = cx
+        c.chunk_z = cz
+        c.moved_chunk = true
+    }
+}
+
+/// Floor division by 16, so negative coordinates land in the right chunk.
+fn floor_div16(v: f64) -> i64 {
+    let n = v.floor().to_i64()
+    if n >= 0i64 { n / 16i64 } else { (n - 15i64) / 16i64 }
+}
+
+/// block_dig: status 0 start, 1 cancel, 2 finish, 3-5 creative break.
+fn on_block_dig(mut c: Conn, mut r: bloodcraft.protocol.Reader) {
+    let status = r.varint()
+    let packed = r.i64()
+    let _face = r.u8()
+    let _sequence = r.varint()
+    let (x, y, z) = unpack_position(packed)
+    if status == 2u64 || status == 0u64 || status == 3u64 {
+        c.edits.push(BlockEdit { x, y, z, state: bloodcraft.world.AIR })
+        c.blocks_mined += 1u64
+        if c.gamemode == 0u8 {
+            let v = c.version
+            let base = bloodcraft.terrain.block_at(v, x, y, z)
+            let drop = bloodcraft.gameplay.block_drop(base, v)
+            if drop != 0u64 {
+                let leftover = bloodcraft.gameplay.add_item(mut c.inv, drop, 1u64)
+                bloodcraft.conn.sync_inventory(mut c)
+                let _ = leftover
+            }
+        }
+    }
+}
+
+/// block_place: hand, location, direction, cursor, inside, sequence.
+fn on_block_place(mut c: Conn, mut r: bloodcraft.protocol.Reader) {
+    let v = c.version
+    let _hand = r.varint()
+    let packed = r.i64()
+    let _direction = r.varint()
+    let _cx = r.f32()
+    let _cy = r.f32()
+    let _cz = r.f32()
+    let _inside = r.bool()
+    if bloodcraft.versions.block_place_world_border(v) { let _wb = r.bool() }
+    let _sequence = r.varint()
+    let (x, y, z) = unpack_position(packed)
+    let slot = 36u64 + c.held_slot.to_u64()
+    let item = if slot < c.inv.len() { c.inv[slot].item } else { 0u64 }
+    // The clicked block is a container, crafting table or furnace: ask the
+    // server to open it rather than placing a block.
+    if item == 0u64 {
+        c.opens.push(bloodcraft.net.pack_pos(x, y, z))
+        return
+    }
+    let state = if item == v.item_wheat_seeds { v.block_wheat }
+        else if item == v.item_crafting_table { v.block_crafting_table }
+        else if item == v.item_chest { v.block_chest }
+        else if item == v.item_furnace { v.block_furnace }
+        else if item == v.item_cobblestone { v.block_cobblestone }
+        else if item == v.item_oak_planks { v.block_oak_planks }
+        else if item == v.item_oak_log { v.block_oak_log }
+        else if item == v.item_torch { v.block_torch }
+        else if item == v.item_redstone_block { v.block_redstone_block }
+        else if item == v.item_redstone_lamp { v.block_redstone_lamp }
+        else if item == v.item_redstone_torch { v.block_redstone_torch }
+        else if item == v.item_lever { v.block_lever }
+        else if item == v.item_glass { v.block_glass }
+        else if item == v.item_dirt { v.block_dirt }
+        else if item == v.item_stone { v.block_stone }
+        else { v.block_stone }
+    let state2 = if state == 0u64 && item != 0u64 { v.block_stone } else { state }
+    c.edits.push(BlockEdit { x, y: y + 1i64, z, state: state2 })
+    c.blocks_placed += 1u64
+    if c.gamemode == 0u8 && slot < c.inv.len() {
+        if c.inv[slot].count > 0u64 {
+            c.inv[slot].count -= 1u64
+            if c.inv[slot].count == 0u64 { c.inv[slot].item = 0u64 }
+            bloodcraft.conn.sync_inventory(mut c)
+        }
+    }
+    // A placed chest/crafting table/furnace can be opened right away.
+    if state2 == v.block_chest || state2 == v.block_crafting_table || state2 == v.block_furnace {
+        c.opens.push(bloodcraft.net.pack_pos(x, y + 1i64, z))
+    }
+}
+
+fn unpack_position(packed: i64) -> (i64, i64, i64) {
+    let u = packed.to_u64()
+    let x = ((u >> 38u64) & 0x3ffffffu64).to_i64()
+    let z = ((u >> 12u64) & 0x3ffffffu64).to_i64()
+    let y = (u & 0xfffu64).to_i64()
+    (x, y, z)
+}
+
+/// Runs a slash command typed by the player.
+fn run_command(mut c: Conn, cmd: str) {
+    if cmd == "list" {
+        c.chat_out.push("Bloodcraft: 1 player online")
+    } else if cmd == "help" {
+        c.chat_out.push("Bloodcraft commands: /list, /help, /spawn, /pos, /time, /gamemode, /dimension, /give, /heal, /damage, /kill, /craft, /smelt, /map, /stats, /advancements, /chest, /seed, /tp, /summon")
+    } else if cmd == "spawn" {
+        let sy = bloodcraft.terrain.height_at(0i64, 0i64) + 1i64
+        bloodcraft.conn.teleport(mut c, 0.5f64, sy.to_f64(), 0.5f64)
+    } else if cmd == "pos" {
+        c.chat_out.push("Position: ${c.x} ${c.y} ${c.z} (${c.dimension_name})")
+    } else if cmd == "time" || cmd == "time set day" {
+        c.send(bloodcraft.packets.play_update_time(c.version, 0i64, 6000i64))
+        c.chat_out.push("Time set to day")
+    } else if cmd == "time set night" {
+        c.send(bloodcraft.packets.play_update_time(c.version, 0i64, 18000i64))
+        c.chat_out.push("Time set to night")
+    } else if cmd == "gamemode" {
+        if c.gamemode == 0u8 {
+            c.gamemode = 1u8
+            c.send(bloodcraft.packets.play_game_state(c.version, 3u8, 1.0f32))
+            c.chat_out.push("Gamemode set to creative")
+        } else {
+            c.gamemode = 0u8
+            c.send(bloodcraft.packets.play_game_state(c.version, 3u8, 0.0f32))
+            c.chat_out.push("Gamemode set to survival")
+        }
+    } else if cmd == "heal" {
+        c.hp = c.max_hp
+        c.dead = false
+        c.food = 20u64
+        c.send(bloodcraft.packets.play_update_health(c.version, c.hp.to_f32()))
+        c.chat_out.push("Healed to full health")
+    } else if cmd == "kill" {
+        bloodcraft.conn.hurt(mut c, 100.0f64, "You died")
+    } else if cmd.starts_with("damage ") {
+        let amount = bloodcraft.conn.parse_num(cmd[7u64..cmd.len()])
+        if amount > 0.0f64 {
+            bloodcraft.conn.hurt(mut c, amount, "You were damaged")
+        }
+    } else if cmd.starts_with("give ") {
+        let rest = cmd[5u64..cmd.len()].trim()
+        let parts = rest.split(" ")
+        let name = if parts.len() > 0u64 { parts[0] } else { "" }
+        let count = if parts.len() > 1u64 { bloodcraft.conn.parse_num(parts[1]).to_u64() } else { 1u64 }
+        let item = bloodcraft.conn.item_by_name(c.version, name)
+        if item == 0u64 {
+            c.chat_out.push("Unknown item: $name")
+        } else {
+            let _ = bloodcraft.gameplay.add_item(mut c.inv, item, if count == 0u64 { 1u64 } else { count });
+            bloodcraft.conn.sync_inventory(mut c)
+            c.chat_out.push("Gave $count $name")
+        }
+    } else if cmd.starts_with("craft ") {
+        let recipe = cmd[6u64..cmd.len()].trim()
+        let out = bloodcraft.gameplay.craft(mut c.inv, c.version, recipe)
+        if out.item == 0u64 {
+            c.chat_out.push("Cannot craft: $recipe")
+        } else {
+            bloodcraft.gameplay.add_item(mut c.inv, out.item, out.count)
+            c.crafted += 1u64
+            bloodcraft.conn.sync_inventory(mut c)
+            c.chat_out.push("Crafted ${out.count} x $recipe")
+        }
+    } else if cmd == "smelt" {
+        let slot = 36u64 + c.held_slot.to_u64()
+        let in_item = if slot < c.inv.len() { c.inv[slot].item } else { 0u64 }
+        let out = bloodcraft.gameplay.smelt(in_item, c.version)
+        if out == 0u64 {
+            c.chat_out.push("Hold something smeltable (raw iron, sand, log, cobblestone)")
+        } else {
+            bloodcraft.gameplay.remove_item(mut c.inv, in_item, 1u64)
+            bloodcraft.gameplay.add_item(mut c.inv, out, 1u64)
+            bloodcraft.conn.sync_inventory(mut c)
+            c.chat_out.push("Smelted one item")
+        }
+    } else if cmd == "map" {
+        bloodcraft.gameplay.add_item(mut c.inv, c.version.item_filled_map, 1u64)
+        bloodcraft.conn.sync_inventory(mut c)
+        c.send(bloodcraft.packets.play_map(c.version, 1u64, 0i8, false))
+        c.chat_out.push("Map updated")
+    } else if cmd == "stats" {
+        c.chat_out.push("Stats: mined=${c.blocks_mined} placed=${c.blocks_placed} crafted=${c.crafted} deaths=${c.deaths}")
+    } else if cmd == "advancements" {
+        c.send(bloodcraft.packets.play_advancements(c.version))
+        c.chat_out.push("Advancements updated")
+    } else if cmd == "chest" {
+        c.window_pos = bloodcraft.net.pack_pos(c.x.floor().to_i64(), c.y.to_i64(), c.z.floor().to_i64())
+        c.wants_virtual_chest = true
+    } else if cmd == "seed" {
+        c.chat_out.push("Seed: 0 (deterministic terrain)")
+    } else if cmd.starts_with("tp ") {
+        let parts = cmd[3u64..cmd.len()].trim().split(" ")
+        if parts.len() >= 3u64 {
+            let x = bloodcraft.conn.parse_fnum(parts[0])
+            let y = bloodcraft.conn.parse_fnum(parts[1])
+            let z = bloodcraft.conn.parse_fnum(parts[2])
+            bloodcraft.conn.teleport(mut c, x, y, z)
+        }
+    } else if cmd.starts_with("summon ") {
+        let name = cmd[7u64..cmd.len()].trim()
+        // Summoned mobs are handled by the server through the chat line.
+        c.chat_out.push("SUMMON:$name")
+    } else if cmd.starts_with("dimension ") {
+        let which = cmd[10u64..cmd.len()]
+        bloodcraft.conn.change_dimension(mut c, which)
+    } else if cmd == "dimension" {
+        c.chat_out.push("Dimension: ${c.dimension_name} — use /dimension nether|end|overworld")
+    } else {
+        c.chat_out.push("Unknown command: /$cmd")
+    }
+}
+
+fn parse_num(text: str) -> f64 {
+    try {
+        std.num.parse_f64(text)?
+    } catch {
+        std.Malformed { .. } => 0.0f64,
+    }
+}
+
+fn parse_fnum(text: str) -> f64 {
+    bloodcraft.conn.parse_num(text)
+}
+
+/// Maps an item name to the version's item id.
+fn item_by_name(v: bloodcraft.versions.Version, name: str) -> u64 {
+    if name == "stone" { v.item_stone }
+    else if name == "dirt" { v.item_dirt }
+    else if name == "diamond" { v.item_diamond }
+    else if name == "oak_planks" || name == "planks" { v.item_oak_planks }
+    else if name == "diamond_sword" { v.item_diamond_sword }
+    else if name == "stick" { v.item_stick }
+    else if name == "wooden_pickaxe" { v.item_wooden_pickaxe }
+    else if name == "wooden_axe" { v.item_wooden_axe }
+    else if name == "wooden_sword" { v.item_wooden_sword }
+    else if name == "apple" { v.item_apple }
+    else if name == "bread" { v.item_bread }
+    else if name == "wheat" { v.item_wheat }
+    else if name == "wheat_seeds" || name == "seeds" { v.item_wheat_seeds }
+    else if name == "coal" { v.item_coal }
+    else if name == "raw_iron" { v.item_raw_iron }
+    else if name == "iron_ingot" { v.item_iron_ingot }
+    else if name == "oak_log" || name == "log" { v.item_oak_log }
+    else if name == "cobblestone" { v.item_cobblestone }
+    else if name == "crafting_table" { v.item_crafting_table }
+    else if name == "chest" { v.item_chest }
+    else if name == "furnace" { v.item_furnace }
+    else if name == "torch" { v.item_torch }
+    else if name == "redstone_block" { v.item_redstone_block }
+    else if name == "redstone_lamp" { v.item_redstone_lamp }
+    else if name == "redstone_torch" { v.item_redstone_torch }
+    else if name == "lever" { v.item_lever }
+    else if name == "glass" { v.item_glass }
+    else if name == "bow" { v.item_bow }
+    else if name == "arrow" { v.item_arrow }
+    else if name == "iron_sword" { v.item_iron_sword }
+    else if name == "iron_pickaxe" { v.item_iron_pickaxe }
+    else if name == "golden_apple" { v.item_golden_apple }
+    else if name == "cooked_beef" { v.item_cooked_beef }
+    else if name == "rotten_flesh" { v.item_rotten_flesh }
+    else if name == "bone" { v.item_bone }
+    else if name == "string" { v.item_string }
+    else if name == "gunpowder" { v.item_gunpowder }
+    else if name == "leather" { v.item_leather }
+    else if name == "wool" || name == "white_wool" { v.item_white_wool }
+    else if name == "egg" { v.item_egg }
+    else if name == "feather" { v.item_feather }
+    else if name == "iron_chestplate" { v.item_iron_chestplate }
+    else { 0u64 }
+}
+
+/// Handles a craft_recipe_request by recipe index (0..9).
+fn craft_recipe(mut c: Conn, recipe: u64) {
+    let names = ["planks", "stick", "crafting_table", "torch", "wooden_pickaxe", "wooden_sword", "wooden_axe", "bread", "iron_sword", "iron_pickaxe"]
+    if recipe >= names.len() { return }
+    let out = bloodcraft.gameplay.craft(mut c.inv, c.version, names[recipe])
+    if out.item != 0u64 {
+        bloodcraft.gameplay.add_item(mut c.inv, out.item, out.count)
+        c.crafted += 1u64
+        bloodcraft.conn.sync_inventory(mut c)
+    }
+}
+
+/// Applies fall damage and void damage when the player moves.
+fn fall_and_void(mut c: Conn, old_y: f64) {
+    if c.gamemode == 1u8 || c.dead { return }
+    if c.y < -70.0f64 {
+        bloodcraft.conn.hurt(mut c, 4.0f64, "You fell out of the world")
+        return
+    }
+    let drop = old_y - c.y
+    if drop > 3.5f64 && c.y <= bloodcraft.terrain.height_at(c.x.floor().to_i64(), c.z.floor().to_i64()).to_f64() + 2.5f64 {
+        let dmg = (drop - 3.0f64).floor()
+        if dmg > 0.0f64 {
+            bloodcraft.conn.hurt(mut c, dmg, "You hit the ground too hard")
+        }
+    }
+}
+
+/// Applies damage to a player and sends health/death packets.
+pub fn hurt(mut c: Conn, amount: f64, message: str) {
+    if c.dead || c.gamemode == 1u8 { return }
+    c.hp -= amount
+    if c.hp <= 0.0f64 {
+        c.hp = 0.0f64
+        c.dead = true
+        c.deaths += 1u64
+        c.send(bloodcraft.packets.play_update_health(c.version, 0.0f32))
+        c.send(bloodcraft.packets.play_death_combat_event(c.version, c.entity_id, message))
+    } else {
+        c.send(bloodcraft.packets.play_update_health(c.version, c.hp.to_f32()))
+    }
+}
+
+/// Brings a dead player back at spawn with full health.
+pub fn respawn_player(mut c: Conn) {
+    if !c.dead { return }
+    c.dead = false
+    c.hp = c.max_hp
+    c.food = 20u64
+    c.dimension = 0u64
+    c.dimension_name = "minecraft:overworld"
+    let spawn_y = bloodcraft.terrain.height_at(0i64, 0i64) + 1i64
+    c.send(bloodcraft.packets.play_respawn(c.version, 0u64, "minecraft:overworld"))
+    c.x = 0.5f64
+    c.y = spawn_y.to_f64()
+    c.z = 0.5f64
+    bloodcraft.conn.teleport(mut c, 0.5f64, spawn_y.to_f64(), 0.5f64)
+    c.send(bloodcraft.packets.play_update_health(c.version, c.hp.to_f32()))
+    c.send(bloodcraft.packets.play_system_chat(c.version, "You respawned."))
+}
+
+/// Sends every used inventory slot to the client.
+fn sync_inventory(mut c: Conn) {
+    let v = c.version
+    for i in 9u64..41u64 {
+        let slot = if i < c.inv.len() { c.inv[i] } else { bloodcraft.gameplay.Stack { item: 0u64, count: 0u64 } }
+        c.send(bloodcraft.packets.play_set_inventory_slot(v, i, slot.item, slot.count))
+    }
+}
+
+/// Moves the player to another dimension and sends the respawn packet.
+pub fn change_dimension(mut c: Conn, which: str) {
+    let dim: u64 = 0u64
+    let name: str = "minecraft:overworld"
+    if which == "nether" {
+        dim = 3u64
+        name = "minecraft:the_nether"
+    } else if which == "end" {
+        dim = 2u64
+        name = "minecraft:the_end"
+    }
+    c.dimension = dim
+    c.dimension_name = name.clone()
+    c.send(bloodcraft.packets.play_respawn(c.version, dim, name))
+    let spawn_y = bloodcraft.terrain.height_at(0i64, 0i64) + 1i64
+    bloodcraft.conn.teleport(mut c, 0.5f64, spawn_y.to_f64(), 0.5f64)
+    c.chat_out.push("Moved to $name")
+}
+
+/// Sends a teleport and remembers its id.
+pub fn teleport(mut c: Conn, x: f64, y: f64, z: f64) {
+    c.last_teleport += 1u64
+    c.x = x
+    c.y = y
+    c.z = z
+    c.send(bloodcraft.packets.play_position(c.version, c.last_teleport, x, y, z, c.yaw, c.pitch))
+}
+
+/// The packets a client gets once it enters play.
+pub fn Conn.send_join_burst(mut c: Conn) {
+    let v = c.version
+    c.send(bloodcraft.packets.play_login(v, c.entity_id, c.view_distance))
+    c.send(bloodcraft.packets.play_game_state(v, 3u8, 0.0f32))
+    c.send(bloodcraft.packets.play_abilities(v, false, false, false, false))
+    c.send(bloodcraft.packets.play_difficulty(v, 1u8, false))
+    c.send(bloodcraft.packets.play_update_health(v, 20.0f32))
+    c.send(bloodcraft.packets.play_held_item(v, 0u8))
+    c.send(bloodcraft.packets.play_spawn_position(v, 0i64, bloodcraft.terrain.height_at(0i64, 0i64) + 1i64, 0i64, 0.0f32))
+    c.send(bloodcraft.packets.play_update_time(v, 0i64, 6000i64))
+    c.send(bloodcraft.packets.play_update_view_distance(v, c.view_distance))
+    c.send(bloodcraft.packets.play_update_view_position(v, 0i64, 0i64))
+    c.send(bloodcraft.packets.play_player_info_add(v, c.uuid_hi, c.uuid_lo, c.username, 0u64))
+    c.send(bloodcraft.packets.play_playerlist_header(v, "Bloodcraft", "1.20.4 - 26.1"))
+    c.send(bloodcraft.packets.play_experience(v, 0.0f32, 0u64, 0u64))
+    // A title card, a sidebar and a boss bar, so the client shows something
+    // more than an empty screen on join.
+    c.send(bloodcraft.packets.play_title_time(v, 10i32, 70i32, 20i32))
+    c.send(bloodcraft.packets.play_title_text(v, "Bloodcraft"))
+    c.send(bloodcraft.packets.play_title_subtitle(v, "1.20.4 - 26.1"))
+    c.send(bloodcraft.packets.play_scoreboard_create(v, "bloodcraft", "Bloodcraft"))
+    c.send(bloodcraft.packets.play_scoreboard_score(v, "bloodcraft", "Players", 1i64))
+    c.send(bloodcraft.packets.play_scoreboard_score(v, "bloodcraft", "Version", 2i64))
+    c.send(bloodcraft.packets.play_scoreboard_display(v, "bloodcraft"))
+    c.send(bloodcraft.packets.play_boss_bar(v, 0x424C4F4F44435241u64, 0x4654000000000001u64, "Bloodcraft", 1.0f32))
+    c.send(bloodcraft.packets.play_sound(v, 0u64, 0u64, 0i32, 64i32, 0i32, 1.0f32, 1.0f32))
+    c.send(bloodcraft.packets.play_advancements(v))
+    c.send(bloodcraft.packets.play_statistics(v, 0u64, 0u64, 0u64))
+    bloodcraft.conn.give_starter_items(mut c)
+    let spawn_y = bloodcraft.terrain.height_at(0i64, 0i64) + 1i64
+    bloodcraft.conn.teleport(mut c, 0.5f64, spawn_y.to_f64(), 0.5f64)
+}
+
+/// Gives the player a starter inventory: stone, dirt, planks, a diamond,
+/// a sword, logs, coal, seeds and torches.
+pub fn give_starter_items(mut c: Conn) {
+    let v = c.version
+    c.inv = bloodcraft.gameplay.empty_inventory()
+    c.inv[36u64] = bloodcraft.gameplay.Stack { item: v.item_stone, count: 64u64 }
+    c.inv[37u64] = bloodcraft.gameplay.Stack { item: v.item_dirt, count: 64u64 }
+    c.inv[38u64] = bloodcraft.gameplay.Stack { item: v.item_oak_planks, count: 64u64 }
+    c.inv[39u64] = bloodcraft.gameplay.Stack { item: v.item_diamond, count: 16u64 }
+    c.inv[40u64] = bloodcraft.gameplay.Stack { item: v.item_diamond_sword, count: 1u64 }
+    c.inv[9u64] = bloodcraft.gameplay.Stack { item: v.item_oak_log, count: 8u64 }
+    c.inv[10u64] = bloodcraft.gameplay.Stack { item: v.item_coal, count: 8u64 }
+    c.inv[11u64] = bloodcraft.gameplay.Stack { item: v.item_wheat_seeds, count: 16u64 }
+    c.inv[12u64] = bloodcraft.gameplay.Stack { item: v.item_torch, count: 16u64 }
+    bloodcraft.conn.sync_inventory(mut c)
+}
+
+/// Public wrapper so the server can resync inventory slots after container moves.
+pub fn sync_inventory_public(mut c: Conn) {
+    bloodcraft.conn.sync_inventory(mut c)
+}
+
+/// Drains and returns the chat lines this connection produced.
+pub fn Conn.take_chat(mut c: Conn) -> Vec<str> {
+    std.mem.take(mut c.chat_out)
+}
+
+/// Drains and returns the block edits this connection asked for.
+pub fn Conn.take_edits(mut c: Conn) -> Vec<BlockEdit> {
+    std.mem.take(mut c.edits)
+}
+
+// ---- tests -----------------------------------------------------------
+
+fn handshake(mut c: Conn, protocol: u64, next: u64) {
+    let w = bloodcraft.protocol.Writer.with_capacity(64u64)
+    w.varint(0x00u64)
+    w.varint(protocol)
+    w.str("localhost")
+    w.u16(25565u16)
+    w.varint(next)
+    c.on_bytes(bloodcraft.protocol.frame(w.view()).view_of())
+}
+
+/// Sends one framed packet the way a client would, through compression when the
+/// connection has a threshold set.
+fn feed(mut c: Conn, framed: std.bytes.Bytes) {
+    if c.threshold > 0u64 {
+        let wrapped = bloodcraft.compress.wrap(framed.view_of(), c.threshold)
+        c.on_bytes(wrapped)
+    } else {
+        c.on_bytes(framed.view_of())
+    }
+}
+
+test "handshake then status ping answers with server info" {
+    let c = bloodcraft.conn.Conn.new(1i32)
+    bloodcraft.conn.handshake(mut c, 769u64, 1u64)
+    assert c.state is .Status
+    let req = bloodcraft.protocol.Writer.with_capacity(8u64)
+    req.varint(0x00u64)
+    c.on_bytes(bloodcraft.protocol.frame(req.view()).view_of())
+    assert c.outbox.len() > 0u64
+
+}
+
+test "login start yields a login success and moves to configuration" {
+    let c = bloodcraft.conn.Conn.new(1i32)
+    bloodcraft.conn.handshake(mut c, 769u64, 2u64)
+    assert c.state is .Login
+
+    let ls = bloodcraft.protocol.Writer.with_capacity(64u64)
+    ls.varint(0x00u64)
+    ls.str("Saffron")
+    for i in 0..16u64 { ls.u8(i.to_u8()) }
+    c.on_bytes(bloodcraft.protocol.frame(ls.view()).view_of())
+    assert c.username == "Saffron"
+    assert c.outbox.len() > 0u64
+
+    let ack = bloodcraft.protocol.Writer.with_capacity(8u64)
+    ack.varint(0x03u64)
+    bloodcraft.conn.feed(mut c, bloodcraft.protocol.frame(ack.view()))
+    assert c.state is .Configuration
+    assert c.needs_registry
+
+}
+
+test "a chat message becomes an outgoing chat line" {
+    let c = bloodcraft.conn.Conn.new(1i32)
+    c.state = .Play
+    c.username = "Saffron"
+    let m = bloodcraft.protocol.Writer.with_capacity(64u64)
+    m.varint(c.version.play_toServer_chat_message)
+    m.str("selam")
+    bloodcraft.conn.feed(mut c, bloodcraft.protocol.frame(m.view()))
+    let lines = c.take_chat()
+    assert lines.len() == 1u64
+    assert lines[0] == "<Saffron> selam"
+
+}
+
+test "the version is picked from the handshake" {
+    let c = bloodcraft.conn.Conn.new(1i32)
+    bloodcraft.conn.handshake(mut c, 765u64, 2u64)
+    assert c.version.protocol == 765u64
+    assert c.version.name == "1.20.4"
+    let d = bloodcraft.conn.Conn.new(1i32)
+    bloodcraft.conn.handshake(mut d, 775u64, 2u64)
+    assert d.version.protocol == 775u64
+    assert d.version.name == "26.1"
+
+}
+
+test "block dig turns the clicked block into air" {
+    let c = bloodcraft.conn.Conn.new(1i32)
+    c.state = .Play
+    let m = bloodcraft.protocol.Writer.with_capacity(64u64)
+    m.varint(c.version.play_toServer_block_dig)
+    m.varint(2u64)                       // finish
+    // packed position for (0, 61, 0)
+    let packed = (0u64 << 38u64) | (0u64 << 12u64) | 61u64
+    m.i64(packed.to_i64())
+    m.u8(1u8)
+    m.varint(1u64)
+    c.on_bytes(bloodcraft.protocol.frame(m.view()).view_of())
+    let edits = c.take_edits()
+    assert edits.len() == 1u64
+    assert edits[0].y == 61i64
+    assert edits[0].state == bloodcraft.world.AIR
+
+}

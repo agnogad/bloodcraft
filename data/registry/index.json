@@ -1,0 +1,79 @@
+{
+  "version": "1.21.4",
+  "protocol": 769,
+  "total": 88007,
+  "packets": [
+    {
+      "key": "minecraft:worldgen/biome",
+      "file": "minecraft_worldgen_biome.bin",
+      "bytes": 22148,
+      "entries": 64
+    },
+    {
+      "key": "minecraft:chat_type",
+      "file": "minecraft_chat_type.bin",
+      "bytes": 1541,
+      "entries": 7
+    },
+    {
+      "key": "minecraft:trim_pattern",
+      "file": "minecraft_trim_pattern.bin",
+      "bytes": 3161,
+      "entries": 18
+    },
+    {
+      "key": "minecraft:trim_material",
+      "file": "minecraft_trim_material.bin",
+      "bytes": 2039,
+      "entries": 10
+    },
+    {
+      "key": "minecraft:wolf_variant",
+      "file": "minecraft_wolf_variant.bin",
+      "bytes": 1931,
+      "entries": 9
+    },
+    {
+      "key": "minecraft:painting_variant",
+      "file": "minecraft_painting_variant.bin",
+      "bytes": 10519,
+      "entries": 50
+    },
+    {
+      "key": "minecraft:dimension_type",
+      "file": "minecraft_dimension_type.bin",
+      "bytes": 1787,
+      "entries": 4
+    },
+    {
+      "key": "minecraft:damage_type",
+      "file": "minecraft_damage_type.bin",
+      "bytes": 5530,
+      "entries": 49
+    },
+    {
+      "key": "minecraft:banner_pattern",
+      "file": "minecraft_banner_pattern.bin",
+      "bytes": 4948,
+      "entries": 43
+    },
+    {
+      "key": "minecraft:enchantment",
+      "file": "minecraft_enchantment.bin",
+      "bytes": 29790,
+      "entries": 42
+    },
+    {
+      "key": "minecraft:jukebox_song",
+      "file": "minecraft_jukebox_song.bin",
+      "bytes": 3208,
+      "entries": 19
+    },
+    {
+      "key": "minecraft:instrument",
+      "file": "minecraft_instrument.bin",
+      "bytes": 1405,
+      "entries": 8
+    }
+  ]
+}

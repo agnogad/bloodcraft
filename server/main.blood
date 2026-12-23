@@ -1,0 +1,114 @@
+namespace bloodcraft_server
+
+// Bloodcraft: a Minecraft Java Edition server written in Blood.
+//
+// Speaks protocol 765 (1.20.4) through 775 (26.1). One non-blocking listener,
+// one poll queue, a per-connection state machine. No threads, no garbage
+// collector, no Java.
+
+pub const DEFAULT_PORT: u16 = 25565u16
+pub const TICK_MS: u64 = 50u64
+
+/// Reads the port from BLOODCRAFT_PORT, else 25565.
+pub fn port() -> u16 needs { std.sys.Env } {
+    let text = std.sys.Env.var("BLOODCRAFT_PORT") ?? "25565"
+    let n = try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+    if n == 0u64 || n > 65535u64 { bloodcraft_server.DEFAULT_PORT } else { n.to_u16() }
+}
+
+/// The data directory holding the registry packets, next to the binary.
+pub fn data_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("BLOODCRAFT_DATA") ?? "data/registry"
+}
+
+/// Runs the server until the poll queue fails.
+pub fn serve(p: u16, registry_dir: str) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } {
+    let listener = try {
+        std.sys.Net.listen(std.sys.SocketAddr.unspecified(p), std.sys.ListenOptions {})?
+    } catch {
+        err => return err,
+    }
+    let blocked: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .None
+    } catch { err => .Some(err) }
+    let raw = std.os.into_raw(move listener)
+    if blocked is .Some(value) {
+        bloodcraft.net.close_fd(raw)
+        return value
+    }
+    let poll: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(queue) = poll else {
+        bloodcraft.net.close_fd(raw)
+        return std.sys.io(std.sys.IoKind.Invalid, "poll")
+    }
+    let mut_q = queue
+    let s = bloodcraft.net.Server.new()
+    s.registry_dir = registry_dir.clone()
+    s.world_path = std.path.join(registry_dir, "../world.bcw")
+    bloodcraft.net.load_world(mut s)
+    std.sys.Stdio.eprintln("Bloodcraft 0.2.0 — protocols ${bloodcraft.versions.OLDEST}..${bloodcraft.versions.NEWEST} (1.20.4 - 26.1)")
+    std.sys.Stdio.eprintln("Listening on 0.0.0.0:$p")
+
+    let watched = bloodcraft.net.watch_token(mut mut_q, raw, bloodcraft.net.LISTENER_TOKEN, std.sys.Interest.of(.Readable))
+    if !watched {
+        std.sys.Poll.close(mut mut_q) ?? ()
+        bloodcraft.net.close_fd(raw)
+        return std.sys.io(std.sys.IoKind.Invalid, "listener")
+    }
+
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    let stopped: std.sys.IoError = loop (ticks: u64 = 0u64) {
+        let failed: Option<std.sys.IoError> = try {
+            // 50 ms tick: short enough for keep-alives, long enough to idle cheaply.
+            let _ = std.sys.Poll.wait(mut mut_q, mut ready, .Some(bloodcraft_server.TICK_MS * 1000000u64))?;
+            for i in 0..ready.len() {
+                let ev = ready[i]
+                if ev.token.raw == bloodcraft.net.LISTENER_TOKEN {
+                    bloodcraft.net.accept_all(mut s, mut mut_q, raw)
+                } else {
+                    bloodcraft.net.on_client(mut s, mut mut_q, (ev.token.raw - 1u64).to_i32(), ev.writable, ev.hangup || ev.error)
+                }
+            }
+            bloodcraft.net.apply_edits(mut s, mut mut_q)
+            bloodcraft.net.broadcast_chat(mut s, mut mut_q)
+            if ticks % 10u64 == 0u64 {
+                bloodcraft.net.tick_mobs(mut s, mut mut_q)
+                bloodcraft.net.tick_crops(mut s, mut mut_q)
+            }
+            bloodcraft.net.flush_all(mut s, mut mut_q)
+            if ticks % 300u64 == 0u64 {
+                bloodcraft.net.tick_keep_alive(mut s, mut mut_q)
+            }
+            if ticks % 100u64 == 0u64 {
+                bloodcraft.net.save_world(mut s)
+            }
+            .None
+        } catch { err => .Some(err) }
+        match failed {
+            .Some(value) => break value,
+            .None => continue(ticks + 1u64),
+        }
+    }
+    std.sys.Poll.close(mut mut_q) ?? ()
+    bloodcraft.net.save_world(mut s)
+    bloodcraft.net.close_fd(raw)
+    stopped
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Process } {
+    let p = bloodcraft_server.port()
+    let dir = bloodcraft_server.data_dir()
+    let stopped = bloodcraft_server.serve(p, dir)
+    std.sys.Stdio.eprintln("Bloodcraft stopped: ${stopped.kind}")
+    1
+}
