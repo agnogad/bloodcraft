@@ -52,6 +52,96 @@ pub fn make_ping(time: u64, client_guid: u64) -> Vec<u8> {
     out.view_of().to_vec()
 }
 
+
+fn magic_ok(b: [u8], at: u64) -> bool {
+    if b.len() < at + 16u64 { return false }
+    for i in 0..16u64 {
+        if b[at + i] != bloodcraft.bedrock.MAGIC[i] { return false }
+    }
+    true
+}
+
+fn write_addr(mut out: std.bytes.Bytes, port: u16) {
+    out.push_byte(4u8)
+    out.push_byte(127u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    out.push_u16_be(port)
+}
+
+/// OpenConnectionReply1 for an OpenConnectionRequest1.
+pub fn reply1(request: [u8], guid: u64, mtu: u16) -> Option<Vec<u8>> {
+    if request.len() < 18u64 || request[0] != 0x05u8 { return .None }
+    if !bloodcraft.bedrock.magic_ok(request, 1u64) { return .None }
+    let out = std.bytes.Bytes.with_capacity(28u64)
+    out.push_byte(0x06u8)
+    out.push_bytes(bloodcraft.bedrock.MAGIC)
+    out.push_u64_be(guid)
+    out.push_byte(0u8)
+    out.push_u16_be(mtu)
+    .Some(out.view_of().to_vec())
+}
+
+/// OpenConnectionReply2 for an OpenConnectionRequest2.
+pub fn reply2(request: [u8], guid: u64, mtu: u16, port: u16) -> Option<Vec<u8>> {
+    if request.len() < 27u64 || request[0] != 0x07u8 { return .None }
+    if !bloodcraft.bedrock.magic_ok(request, 1u64) { return .None }
+    let out = std.bytes.Bytes.with_capacity(40u64)
+    out.push_byte(0x08u8)
+    out.push_bytes(bloodcraft.bedrock.MAGIC)
+    out.push_u64_be(guid)
+    bloodcraft.bedrock.write_addr(mut out, port)
+    out.push_u16_be(mtu)
+    out.push_byte(0u8)
+    .Some(out.view_of().to_vec())
+}
+
+/// ConnectionRequestAccepted for a RakNet ConnectionRequest.
+pub fn accepted(request: [u8], port: u16, guid: u64) -> Option<Vec<u8>> {
+    if request.len() < 34u64 || request[0] != 0x09u8 { return .None }
+    if !bloodcraft.bedrock.magic_ok(request, 1u64) { return .None }
+    let time = bloodcraft.bedrock.read_u64_be(request, 25u64)
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_byte(0x10u8)
+    bloodcraft.bedrock.write_addr(mut out, port)
+    out.push_u16_be(0u16)              // system index
+    for _ in 0..10u64 {
+        bloodcraft.bedrock.write_addr(mut out, port)
+    }
+    out.push_u64_be(time)
+    out.push_u64_be(guid)
+    .Some(out.view_of().to_vec())
+}
+
+test "RakNet connection reply packets are well formed" {
+    let magic = bloodcraft.bedrock.MAGIC
+    let req1 = std.bytes.Bytes.with_capacity(30u64)
+    req1.push_byte(0x05u8)
+    req1.push_bytes(magic)
+    req1.push_byte(11u8)
+    for _ in 0..12u64 { req1.push_byte(0u8) }
+    let r1 = bloodcraft.bedrock.reply1(req1.view_of(), 42u64, 1400u16)
+    assert r1 is .Some(_)
+    let bytes = r1 ?? Vec.new()
+    assert bytes[0] == 0x06u8
+    assert bloodcraft.bedrock.read_u64_be(bytes.view_of(), 17u64) == 42u64
+}
+
+test "RakNet connection request gets accepted" {
+    let req = std.bytes.Bytes.with_capacity(40u64)
+    req.push_byte(0x09u8)
+    req.push_bytes(bloodcraft.bedrock.MAGIC)
+    req.push_u64_be(99u64)
+    req.push_u64_be(1234u64)
+    req.push_byte(0u8)
+    let ans = bloodcraft.bedrock.accepted(req.view_of(), 19132u16, 7u64)
+    assert ans is .Some(_)
+    let bytes = ans ?? Vec.new()
+    assert bytes[0] == 0x10u8
+    assert bytes.len() > 80u64
+}
+
 test "a bedrock ping gets a pong with the MOTD" {
     let ping = bloodcraft.bedrock.make_ping(1234u64, 99u64)
     let answer = bloodcraft.bedrock.pong(ping.view_of(), "Bloodcraft", 7u64, 19132u64, 1u64, 20u64)

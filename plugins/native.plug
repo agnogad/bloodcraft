@@ -1,0 +1,5 @@
+# External executable plugin: any language that can run as a program.
+name=NativeDemo
+exec=plugins/hello.sh
+command=native
+command=whoami

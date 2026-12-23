@@ -6,7 +6,7 @@
 No Java. No JVM. No garbage collector. One binary, one non-blocking poll loop, eleven protocol versions on the same port.
 
 [![Protocols](https://img.shields.io/badge/protocols-765–775%20(11%20versions)-ff3b5c?style=flat-square)](https://github.com/anomalyco/blood)
-[![Tests](https://img.shields.io/badge/tests-65%20passing-brightgreen?style=flat-square)](#verification)
+[![Tests](https://img.shields.io/badge/tests-68%20passing-brightgreen?style=flat-square)](#verification)
 [![RSS](https://img.shields.io/badge/idle%20RSS-2.5%20MiB-ff8a5c?style=flat-square)](#benchmarks)
 [![Startup](https://img.shields.io/badge/startup-2.4%20ms-ff3b5c?style=flat-square)](#benchmarks)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](#license)
@@ -78,8 +78,8 @@ Measured on this machine — Linux x86-64, Blood 0.0.20.
 - **Combat** — bow and arrow projectiles with gravity and hit detection, sword attacks, creeper and TNT explosions with block destruction and area damage.
 - **TNT** — armed fuse, block-breaking blast radius, player and mob damage.
 - **Administration** — operator list, whitelist on/off/add/remove, ban/unban, kick, private messages, player teleport; persisted in `ops.txt`, `whitelist.txt` and `banned.txt`.
-- **Plugin system** — data-driven `plugins/*.plug` files add join messages and custom chat commands; hot-loaded at startup and listed with `/plugins`.
-- **Bedrock server list** — RakNet UDP ping/pong responder on port 19132 so Bedrock clients see the server (full Bedrock gameplay sessions use a different protocol and are not translated).
+- **Plugin system** — data-driven `plugins/*.plug` files plus external executable plugins (`exec=`, any language), WASM plugins via `wasmtime` (`.wasm`), and a Paper/Spigot JAR bridge hook (`BLOODCRAFT_JAR_BRIDGE`); listed with `/plugins`.
+- **Bedrock networking** — RakNet UDP listener on port 19132 answers server-list ping/pong and the connection handshake (`OpenConnectionRequest1/2`, `ConnectionRequestAccepted`) so Bedrock clients discover and connect to the entry point.
 - **Proxy forwarding** — `proxy-forwarding=legacy` accepts BungeeCord/Velocity legacy handshake forwarding (host\0ip\0uuid\0username) for backend servers behind a proxy.
 - **Maps** — 128×128 filled-map packet.
 - **Chat & commands** — broadcast chat plus `/help`, `/list`, `/pos`, `/spawn`, `/time`, `/gamemode`, `/dimension`, `/give`, `/heal`, `/damage`, `/kill`, `/craft`, `/smelt`, `/map`, `/stats`, `/advancements`, `/chest`, `/seed`, `/tp`, `/summon`, `/weather`, `/clear`, `/tps`, `/save`, `/xp`, `/difficulty`, `/me`, `/setblock`, `/fill`, `/op`, `/deop`, `/whitelist`, `/ban`, `/unban`, `/kick`, `/msg`.
@@ -115,6 +115,8 @@ Requires `openssl` and `curl` on the host. Offline mode is the default.
 bloodcraft/
 ├── workspace.blood
 ├── plugins/example.plug     # sample data-driven plugin
+├── plugins/native.plug      # sample external executable plugin
+├── plugins/hello.sh         # native plugin demo script
 ├── pkg/bloodcraft/          # the library
 │   ├── protocol.blood       # varints, strings, packet framing, Reader/Writer
 │   ├── versions.blood       # GENERATED: 11 protocol tables + ids
@@ -153,7 +155,7 @@ bloodcraft/
 
 ```bash
 blood check
-blood test                        # 65 unit tests
+blood test                        # 68 unit tests
 blood build bloodcraft_server.main -o ./bloodcraft
 
 BLOODCRAFT_PORT=25565 BLOODCRAFT_DATA=data/registry ./bloodcraft
@@ -198,7 +200,7 @@ bedrock-enabled=true
 ## Verification
 
 ```bash
-blood test                              # 65 unit tests
+blood test                              # 68 unit tests
 node tools/multi_client.js 25599        # every protocol version, full handshake
 node tools/play_client.js 25599 1.21.4
 node tools/stream_client.js 25599 1.21.4
@@ -212,7 +214,7 @@ Latest results:
 
 | Check | Result |
 |---|---|
-| Unit tests | **65 / 65 PASS** |
+| Unit tests | **68 / 68 PASS** |
 | Multi-version handshake | **11 / 11 PASS** |
 | Chat / commands / dig / place | **PLAY PASS** |
 | Chunk streaming | **STREAM PASS** — 25 → 35 chunks, 10 unloaded |
@@ -237,7 +239,7 @@ Writes one `Version` record per protocol with packet ids, block states, item ids
 
 Bloodcraft is a compact core implementation, not a byte-for-byte vanilla rewrite. Village huts and trees are deterministic procedural structures, the recipe table covers core survival recipes, redstone propagates through wire to adjacent lamps, and containers track 27-slot chests.
 
-Plugin files use a simple `key=value` format (see `plugins/example.plug`), Bedrock clients get a live RakNet server-list ping, and proxy deployments can forward player identity from BungeeCord/Velocity.
+Plugin files use a simple `key=value` format (see `plugins/example.plug` and `plugins/native.plug`); external plugins run as a subprocess and receive `command <trigger> <player>` arguments, WASM plugins launch through `wasmtime`, and Paper/Spigot jars are delegated to the configured JAR bridge. Bedrock clients get RakNet discovery and handshake replies on UDP, and proxy deployments can forward player identity from BungeeCord/Velocity.
 
 Architecture and feature direction are inspired by **[Soulshale](https://github.com/hthoene/soulshale)** — a vanilla-faithful Minecraft server in Rust. Bloodcraft takes that single-listener, no-GC philosophy and applies it to [Blood](https://github.com/anomalyco/blood).
 

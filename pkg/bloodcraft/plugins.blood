@@ -16,11 +16,15 @@ pub struct PluginCommand {
 pub struct Plugin {
     pub name: str = "plugin",
     pub join_message: str = "",
+    /// External program to run for commands/events (native, script, wasm).
+    pub exec_path: str = "",
+    /// Arguments placed before the event arguments (e.g. the .wasm path).
+    pub exec_args: Vec<str> = Vec.new(),
     pub commands: Vec<PluginCommand> = Vec.new(),
 }
 
 pub fn parse(text: str) -> Plugin {
-    let out = Plugin { commands: Vec.new() }
+    let out = Plugin { commands: Vec.new(), exec_args: Vec.new() }
     let lines = text.lines()
     for i in 0..lines.len() {
         let line = lines[i].trim()
@@ -30,11 +34,18 @@ pub fn parse(text: str) -> Plugin {
         let value = line[at + 1u64..line.len()].trim()
         if key == "name" { out.name = value.clone() }
         else if key == "join" { out.join_message = value.clone() }
+        else if key == "exec" { out.exec_path = value.clone() }
+        else if key == "arg" { out.exec_args.push(value.clone()) }
         else if key == "command" {
-            let eq = try { value.find("=")? } catch { std.NotFound { .. } => continue }
+            let eq = try { value.find("=")? } catch { std.NotFound { .. } => {
+                if !value.is_empty() {
+                    out.commands.push(PluginCommand { trigger: value.clone(), response: "".clone() })
+                }
+                continue
+            } }
             let trigger = value[0u64..eq].trim()
             let response = value[eq + 1u64..value.len()].trim()
-            if !trigger.is_empty() && !response.is_empty() {
+            if !trigger.is_empty() {
                 out.commands.push(PluginCommand { trigger: trigger.clone(), response: response.clone() })
             }
         }
@@ -43,15 +54,34 @@ pub fn parse(text: str) -> Plugin {
 }
 
 /// Loads every `*.plug` file under `dir`; a missing directory yields none.
-pub fn load_dir(dir: str) -> Vec<Plugin> needs { std.sys.Fs } {
+pub fn load_dir(dir: str) -> Vec<Plugin> needs { std.sys.Fs, std.sys.Env } {
     let out = Vec.with_capacity(4u64)
     let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return out }
     for i in 0..entries.len() {
         let e = entries[i]
-        if !e.name.ends_with(".plug") { continue }
         let path = std.path.join(dir, e.name.clone())
-        let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => continue }
-        out.push(bloodcraft.plugins.parse(text))
+        if e.name.ends_with(".plug") {
+            let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => continue }
+            out.push(bloodcraft.plugins.parse(text))
+        } else if e.name.ends_with(".wasm") {
+            // WASM plugin: run through wasmtime when it is installed.
+            let stem = e.name[0u64..e.name.len() - 5u64].clone()
+            let p = Plugin { name: stem.clone(), join_message: "".clone(), exec_path: "wasmtime".clone(), exec_args: Vec.new(), commands: Vec.new() }
+            p.exec_args.push(path.clone())
+            p.commands.push(PluginCommand { trigger: stem, response: "".clone() })
+            out.push(p)
+        } else if e.name.ends_with(".jar") {
+            // Paper/Spigot jar: delegated to the external bridge named by
+            // BLOODCRAFT_JAR_BRIDGE (the JVM bridge owns the Bukkit API).
+            let bridge = std.sys.Env.var("BLOODCRAFT_JAR_BRIDGE") ?? ""
+            if !bridge.is_empty() {
+                let stem = e.name[0u64..e.name.len() - 4u64].clone()
+                let p = Plugin { name: stem.clone(), join_message: "".clone(), exec_path: bridge.clone(), exec_args: Vec.new(), commands: Vec.new() }
+                p.exec_args.push(path.clone())
+                p.commands.push(PluginCommand { trigger: stem, response: "".clone() })
+                out.push(p)
+            }
+        }
     }
     out
 }
@@ -63,6 +93,14 @@ test "a plugin file parses name, join message and commands" {
     assert p.commands.len() == 1u64
     assert p.commands[0].trigger == "hello"
     assert p.commands[0].response == "Hi from plugin"
+}
+
+test "an external plugin records its executable" {
+    let p = bloodcraft.plugins.parse("name=Native\nexec=plugins/hello.sh\ncommand=hello\n")
+    assert p.exec_path == "plugins/hello.sh"
+    assert p.commands.len() == 1u64
+    assert p.commands[0].trigger == "hello"
+    assert p.commands[0].response == ""
 }
 
 test "comments and blank lines are ignored" {

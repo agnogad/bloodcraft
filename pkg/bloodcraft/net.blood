@@ -86,7 +86,17 @@ pub fn poll_bedrock(fd: i32, cfg: bloodcraft.config.Config, players: u64) needs 
         let _ = std.os.into_raw(move f)
         let .Some(info) = got else { break }
         let ping = buf.view_of()
-        match bloodcraft.bedrock.pong(ping, cfg.motd.clone(), 0x424C4F4F44435241u64, cfg.bedrock_port, players, cfg.max_players) {
+        let guid = 0x424C4F4F44435241u64
+        let reply_opt: Option<Vec<u8>> = if ping.len() > 0u64 && (ping[0] == 0x05u8) {
+            bloodcraft.bedrock.reply1(ping, guid, 1400u16)
+        } else if ping.len() > 0u64 && ping[0] == 0x07u8 {
+            bloodcraft.bedrock.reply2(ping, guid, 1400u16, cfg.bedrock_port.to_u16())
+        } else if ping.len() > 0u64 && ping[0] == 0x09u8 {
+            bloodcraft.bedrock.accepted(ping, cfg.bedrock_port.to_u16(), guid)
+        } else {
+            bloodcraft.bedrock.pong(ping, cfg.motd.clone(), guid, cfg.bedrock_port, players, cfg.max_players)
+        }
+        match reply_opt {
             .Some(reply) => {
                 let sf = std.os.from_raw(fd)
                 let _ = try {
@@ -1647,7 +1657,7 @@ pub fn handle_admin(mut s: Server, mut c: bloodcraft.conn.Conn, line: str) needs
 
 
 /// Executes a plugin command (or lists loaded plugins).
-pub fn handle_plugin(mut s: Server, mut c: bloodcraft.conn.Conn, line: str) {
+pub fn handle_plugin(mut s: Server, mut c: bloodcraft.conn.Conn, line: str) needs { std.sys.Process } {
     let cmd = line[10u64..line.len()].trim()
     if cmd == "plugins" {
         let names = ""
@@ -1667,7 +1677,28 @@ pub fn handle_plugin(mut s: Server, mut c: bloodcraft.conn.Conn, line: str) {
         let p = s.plugins[i]
         for j in 0..p.commands.len() {
             if p.commands[j].trigger == first {
-                c.send(bloodcraft.packets.play_system_chat(c.version, p.commands[j].response.clone()))
+                if !p.commands[j].response.is_empty() {
+                    c.send(bloodcraft.packets.play_system_chat(c.version, p.commands[j].response.clone()))
+                    return
+                }
+                if !p.exec_path.is_empty() {
+                    let args = Vec.with_capacity(p.exec_args.len() + 4u64)
+                    for ai in 0..p.exec_args.len() { args.push(p.exec_args[ai].clone()) }
+                    args.push("command")
+                    args.push(first.clone())
+                    args.push(c.username.clone())
+                    let proc = std.sys.Command { program: p.exec_path.clone(), args, cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 5000000000u64 }
+                    let out: Option<std.sys.BytesOutput> = try { Option.Some(std.sys.run_bytes(proc, 65536u64)?) } catch { std.sys.IoError { .. } => Option.None }
+                    if out is .Some(result) {
+                        let text = try { std.text.from_utf8(result.stdout)? } catch { std.Malformed { .. } => "" }
+                        let trimmed = text.trim()
+                        if !trimmed.is_empty() {
+                            c.send(bloodcraft.packets.play_system_chat(c.version, trimmed.clone()))
+                        }
+                    } else {
+                        c.send(bloodcraft.packets.play_system_chat(c.version, "Plugin ${p.name} could not be started"))
+                    }
+                }
                 return
             }
         }
