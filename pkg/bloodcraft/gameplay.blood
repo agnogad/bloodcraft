@@ -170,6 +170,11 @@ pub fn is_power_source(state: u64, v: bloodcraft.versions.Version) -> bool {
     state == v.block_redstone_block || state == v.block_redstone_torch || state == v.block_lever_on
 }
 
+/// Whether a block state is redstone wire.
+pub fn is_wire(state: u64, v: bloodcraft.versions.Version) -> bool {
+    state == v.block_redstone_wire
+}
+
 /// Whether a block state is a redstone lamp.
 pub fn is_lamp(state: u64, v: bloodcraft.versions.Version) -> bool {
     state == v.block_redstone_lamp || state == v.block_redstone_lamp_lit
@@ -219,6 +224,12 @@ test "smelting maps ores and sand" {
     let v = bloodcraft.versions.of(769u64)
     assert bloodcraft.gameplay.smelt(v.item_raw_iron, v) == v.item_iron_ingot
     assert bloodcraft.gameplay.smelt(v.item_sand, v) == v.item_glass
+}
+
+test "redstone wire is recognised" {
+    let v = bloodcraft.versions.of(769u64)
+    assert bloodcraft.gameplay.is_wire(v.block_redstone_wire, v)
+    assert !bloodcraft.gameplay.is_wire(v.block_stone, v)
 }
 
 test "redstone lamps light near a power source" {

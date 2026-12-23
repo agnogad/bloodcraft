@@ -103,6 +103,12 @@ pub struct Conn {
     enc_out: Vec<u8> = Vec.new(),
     online_mode: bool = false,
     wants_virtual_chest: bool = false,
+    motd: str = "Bloodcraft",
+    max_players: u64 = 20u64,
+    difficulty: u64 = 1u64,
+    server_view_distance: u64 = 8u64,
+    player_count: u64 = 0u64,
+    save_requested: bool = false,
     needs_encryption_begin: bool = false,
     needs_verify: bool = false,
     enc_secret_raw: Vec<u8> = Vec.new(),
@@ -223,7 +229,7 @@ fn on_handshake(mut c: Conn, mut r: bloodcraft.protocol.Reader, id: u64) {
 fn on_status(mut c: Conn, mut r: bloodcraft.protocol.Reader, id: u64) {
     let v = c.version
     if id == 0x00u64 {
-        let json = bloodcraft.packets.status_json("Bloodcraft", 0u64, 20u64, v.protocol, v.name)
+        let json = bloodcraft.packets.status_json(c.motd, c.player_count, c.max_players, v.protocol, v.name)
         c.send(bloodcraft.packets.status_response(v, json))
     } else if id == 0x01u64 {
         let payload = r.i64()
@@ -347,7 +353,8 @@ fn on_play(mut c: Conn, mut r: bloodcraft.protocol.Reader, id: u64) {
     } else if id == v.play_toServer_block_place {
         bloodcraft.conn.on_block_place(mut c, mut r)
     } else if id == v.play_toServer_use_item {
-        // use_item: hand + sequence, nothing to do yet
+        let _hand = r.varint()
+        bloodcraft.conn.use_held_item(mut c)
     } else if id == v.play_toServer_client_command {
         let action = r.varint()
         if action == 0u64 { c.wants_respawn = true }
@@ -581,6 +588,24 @@ fn run_command(mut c: Conn, cmd: str) {
         bloodcraft.conn.sync_inventory(mut c)
         c.send(bloodcraft.packets.play_map(c.version, 1u64, 0i8, false))
         c.chat_out.push("Map updated")
+    } else if cmd == "clear" {
+        c.inv = bloodcraft.gameplay.empty_inventory()
+        bloodcraft.conn.sync_inventory(mut c)
+        c.chat_out.push("Cleared inventory")
+    } else if cmd == "tps" {
+        c.chat_out.push("20.0 TPS (fixed 50 ms tick)")
+    } else if cmd.starts_with("weather ") {
+        let which = cmd[8u64..cmd.len()].trim()
+        if which == "rain" || which == "thunder" {
+            c.send(bloodcraft.packets.play_game_state(c.version, 1u8, 0.0f32))
+            c.chat_out.push("Weather set to rain")
+        } else {
+            c.send(bloodcraft.packets.play_game_state(c.version, 2u8, 0.0f32))
+            c.chat_out.push("Weather set to clear")
+        }
+    } else if cmd == "save" {
+        c.save_requested = true
+        c.chat_out.push("Saving world and players")
     } else if cmd == "stats" {
         c.chat_out.push("Stats: mined=${c.blocks_mined} placed=${c.blocks_placed} crafted=${c.crafted} deaths=${c.deaths}")
     } else if cmd == "advancements" {
@@ -684,6 +709,34 @@ fn craft_recipe(mut c: Conn, recipe: u64) {
     }
 }
 
+
+/// Right-click use for food items: consumes one and restores health/food.
+fn use_held_item(mut c: Conn) {
+    let slot = 36u64 + c.held_slot.to_u64()
+    let v = c.version
+    let item = if slot < c.inv.len() { c.inv[slot].item } else { 0u64 }
+    let heal = 0.0f64
+    let food = 0u64
+    if item == v.item_apple { heal = 2.0f64; food = 4u64 }
+    else if item == v.item_bread { heal = 1.0f64; food = 5u64 }
+    else if item == v.item_cooked_beef { heal = 3.0f64; food = 8u64 }
+    else if item == v.item_golden_apple { heal = 6.0f64; food = 4u64 }
+    else if item == v.item_rotten_flesh { heal = -1.0f64; food = 2u64 }
+    if food == 0u64 { return }
+    if c.inv[slot].count == 0u64 { return }
+    c.inv[slot].count -= 1u64
+    if c.inv[slot].count == 0u64 { c.inv[slot].item = 0u64 }
+    if c.food < 20u64 { c.food += food; if c.food > 20u64 { c.food = 20u64 } }
+    if heal > 0.0f64 && !c.dead {
+        c.hp += heal
+        if c.hp > c.max_hp { c.hp = c.max_hp }
+        c.send(bloodcraft.packets.play_update_health(c.version, c.hp.to_f32()))
+    } else if heal < 0.0f64 && !c.dead {
+        bloodcraft.conn.hurt(mut c, heal * -1.0f64, "You ate rotten flesh")
+    }
+    bloodcraft.conn.sync_inventory(mut c)
+}
+
 /// Applies fall damage and void damage when the player moves.
 fn fall_and_void(mut c: Conn, old_y: f64) {
     if c.gamemode == 1u8 || c.dead { return }
@@ -773,10 +826,12 @@ pub fn teleport(mut c: Conn, x: f64, y: f64, z: f64) {
 /// The packets a client gets once it enters play.
 pub fn Conn.send_join_burst(mut c: Conn) {
     let v = c.version
-    c.send(bloodcraft.packets.play_login(v, c.entity_id, c.view_distance))
+    let view = if c.view_distance < c.server_view_distance { c.view_distance } else { c.server_view_distance }
+    c.view_distance = if view == 0u64 { 8u64 } else { view }
+    c.send(bloodcraft.packets.play_login_in(v, c.entity_id, c.view_distance, c.max_players, c.dimension, c.dimension_name))
     c.send(bloodcraft.packets.play_game_state(v, 3u8, 0.0f32))
     c.send(bloodcraft.packets.play_abilities(v, false, false, false, false))
-    c.send(bloodcraft.packets.play_difficulty(v, 1u8, false))
+    c.send(bloodcraft.packets.play_difficulty(v, c.difficulty.to_u8(), false))
     c.send(bloodcraft.packets.play_update_health(v, 20.0f32))
     c.send(bloodcraft.packets.play_held_item(v, 0u8))
     c.send(bloodcraft.packets.play_spawn_position(v, 0i64, bloodcraft.terrain.height_at(0i64, 0i64) + 1i64, 0i64, 0.0f32))
@@ -799,7 +854,6 @@ pub fn Conn.send_join_burst(mut c: Conn) {
     c.send(bloodcraft.packets.play_sound(v, 0u64, 0u64, 0i32, 64i32, 0i32, 1.0f32, 1.0f32))
     c.send(bloodcraft.packets.play_advancements(v))
     c.send(bloodcraft.packets.play_statistics(v, 0u64, 0u64, 0u64))
-    bloodcraft.conn.give_starter_items(mut c)
     let spawn_y = bloodcraft.terrain.height_at(0i64, 0i64) + 1i64
     bloodcraft.conn.teleport(mut c, 0.5f64, spawn_y.to_f64(), 0.5f64)
 }

@@ -6,7 +6,7 @@
 No Java. No JVM. No garbage collector. One binary, one non-blocking poll loop, eleven protocol versions on the same port.
 
 [![Protocols](https://img.shields.io/badge/protocols-765–775%20(11%20versions)-ff3b5c?style=flat-square)](https://github.com/anomalyco/blood)
-[![Tests](https://img.shields.io/badge/tests-52%20passing-brightgreen?style=flat-square)](#verification)
+[![Tests](https://img.shields.io/badge/tests-57%20passing-brightgreen?style=flat-square)](#verification)
 [![RSS](https://img.shields.io/badge/idle%20RSS-2.5%20MiB-ff8a5c?style=flat-square)](#benchmarks)
 [![Startup](https://img.shields.io/badge/startup-2.4%20ms-ff3b5c?style=flat-square)](#benchmarks)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](#license)
@@ -76,9 +76,15 @@ Measured on this machine — Linux x86-64, Blood 0.0.20.
 - **Redstone** — redstone blocks, torches and levers power adjacent lamps.
 - **Advancements & statistics** — advancement tree and statistics screen.
 - **Maps** — 128×128 filled-map packet.
-- **Chat & commands** — broadcast chat plus `/help`, `/list`, `/pos`, `/spawn`, `/time`, `/gamemode`, `/dimension`, `/give`, `/heal`, `/damage`, `/kill`, `/craft`, `/smelt`, `/map`, `/stats`, `/advancements`, `/chest`, `/seed`, `/tp`, `/summon`.
+- **Chat & commands** — broadcast chat plus `/help`, `/list`, `/pos`, `/spawn`, `/time`, `/gamemode`, `/dimension`, `/give`, `/heal`, `/damage`, `/kill`, `/craft`, `/smelt`, `/map`, `/stats`, `/advancements`, `/chest`, `/seed`, `/tp`, `/summon`, `/weather`, `/clear`, `/tps`, `/save`.
 - **Dimensions** — overworld, nether and the end via respawn packets.
-- **UI packets** — title cards, sidebar scoreboard, boss bar, sound effects.
+- **UI packets** — title cards, sidebar scoreboard, boss bar, sound effects, live tab-list header with player count and world clock.
+- **Day/night & weather** — ticking world clock, per-second time sync, `/weather clear|rain`.
+- **Natural spawning** — mob cap from config, biome-appropriate animals by day and hostiles at night, far-away despawn.
+- **Food** — right-click eating with health and hunger restoration for apples, bread, cooked beef, golden apples and rotten flesh.
+- **Player persistence** — position, health, gamemode, dimension, inventory and statistics saved per player to `data/players/<name>.bcp`.
+- **Config file** — `bloodcraft.conf` controls MOTD, max players, view distance, difficulty, PvP, hardcore, online mode, mob cap, day cycle and spawn protection.
+- **Redstone wire** — flood-fill power propagation from blocks, torches and levers through wire to adjacent lamps.
 
 ### Online mode (optional)
 
@@ -109,6 +115,8 @@ bloodcraft/
 │   ├── terrain.blood        # heightmap, biomes, caves, trees, village huts
 │   ├── mobs.blood           # 8 mob kinds, AI, damage, respawn
 │   ├── gameplay.blood       # inventory, crafting, smelting, redstone, crops
+│   ├── config.blood         # bloodcraft.conf key=value parser
+│   ├── playerdb.blood       # per-player save format (BCP v2)
 │   ├── online.blood         # RSA/AES, server hash, Mojang auth
 │   ├── packets.blood        # every clientbound packet builder, version-aware
 │   ├── compress.blood       # zlib packet framing
@@ -135,7 +143,7 @@ bloodcraft/
 
 ```bash
 blood check
-blood test                        # 52 unit tests
+blood test                        # 57 unit tests
 blood build bloodcraft_server.main -o ./bloodcraft
 
 BLOODCRAFT_PORT=25565 BLOODCRAFT_DATA=data/registry ./bloodcraft
@@ -151,13 +159,31 @@ Connect with Minecraft Java Edition 1.20.4 → 26.1 to `localhost:25565`.
 | `BLOODCRAFT_DATA` | `data/registry` | Registry packet directory |
 | `BLOODCRAFT_ONLINE_MODE` | `0` | Enable Mojang online-mode auth |
 | `BLOODCRAFT_KEYS` | `data/keys` | Online-mode RSA key directory |
+| `BLOODCRAFT_CONFIG` | `bloodcraft.conf` | Server config file path |
+
+### Config file
+
+On first start Bloodcraft writes a documented `bloodcraft.conf`:
+
+```ini
+motd=Bloodcraft
+max-players=20
+view-distance=8
+difficulty=1
+online-mode=false
+pvp=true
+hardcore=false
+max-mobs=24
+day-cycle=true
+spawn-protection=16
+```
 
 ---
 
 ## Verification
 
 ```bash
-blood test                              # 52 unit tests
+blood test                              # 57 unit tests
 node tools/multi_client.js 25599        # every protocol version, full handshake
 node tools/play_client.js 25599 1.21.4
 node tools/stream_client.js 25599 1.21.4
@@ -171,7 +197,7 @@ Latest results:
 
 | Check | Result |
 |---|---|
-| Unit tests | **52 / 52 PASS** |
+| Unit tests | **57 / 57 PASS** |
 | Multi-version handshake | **11 / 11 PASS** |
 | Chat / commands / dig / place | **PLAY PASS** |
 | Chunk streaming | **STREAM PASS** — 25 → 35 chunks, 10 unloaded |
@@ -192,9 +218,11 @@ Writes one `Version` record per protocol with packet ids, block states, item ids
 
 ---
 
-## Scope
+## Scope & inspiration
 
-Bloodcraft is a compact core implementation, not a byte-for-byte vanilla rewrite. Village huts and trees are deterministic procedural structures, the recipe table covers core survival recipes, redstone simulates adjacent power sources and lamps, and containers track 27-slot chests.
+Bloodcraft is a compact core implementation, not a byte-for-byte vanilla rewrite. Village huts and trees are deterministic procedural structures, the recipe table covers core survival recipes, redstone propagates through wire to adjacent lamps, and containers track 27-slot chests.
+
+Architecture and feature direction are inspired by **[Soulshale](https://github.com/hthoene/soulshale)** — a vanilla-faithful Minecraft server in Rust. Bloodcraft takes that single-listener, no-GC philosophy and applies it to [Blood](https://github.com/anomalyco/blood).
 
 ## License
 

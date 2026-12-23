@@ -2,3 +2,5 @@
 .blood/
 data/world.bcw
 data/keys/
+data/players/
+bloodcraft.conf

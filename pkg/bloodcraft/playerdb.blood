@@ -1,0 +1,135 @@
+namespace bloodcraft.playerdb
+
+// Per-player saved state: position, health, gamemode, dimension, inventory
+// and statistics. Stored as a tiny text file under data/players/<name>.bcp.
+
+pub struct PlayerData {
+    pub x: f64 = 0.5f64,
+    pub y: f64 = 62.0f64,
+    pub z: f64 = 0.5f64,
+    pub yaw: f32 = 0.0f32,
+    pub pitch: f32 = 0.0f32,
+    pub hp: f64 = 20.0f64,
+    pub food: u64 = 20u64,
+    pub gamemode: u8 = 0u8,
+    pub dimension: u64 = 0u64,
+    pub dimension_name: str = "minecraft:overworld",
+    pub blocks_mined: u64 = 0u64,
+    pub blocks_placed: u64 = 0u64,
+    pub crafted: u64 = 0u64,
+    pub mobs_killed: u64 = 0u64,
+    pub deaths: u64 = 0u64,
+    pub inv: Vec<bloodcraft.gameplay.Stack> = Vec.new(),
+}
+
+/// A safe file name for a username.
+pub fn file_name(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len() + 8u64)
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 45u8
+        if ok { out.push_byte(c) } else { out.push_byte(95u8) }
+    }
+    out.to_str() ?? "player"
+}
+
+pub fn encode(d: PlayerData) -> str {
+    let s = "v2\n"
+    s.push("pos ${d.x} ${d.y} ${d.z} ${d.yaw} ${d.pitch}\n")
+    s.push("hp ${d.hp} ${d.food}\n")
+    s.push("game ${d.gamemode} ${d.dimension} ${d.dimension_name}\n")
+    s.push("stats ${d.blocks_mined} ${d.blocks_placed} ${d.crafted} ${d.mobs_killed} ${d.deaths}\n")
+    for i in 0..d.inv.len() {
+        let st = d.inv[i]
+        if st.count > 0u64 && st.item != 0u64 {
+            s.push("slot ${i} ${st.item} ${st.count}\n")
+        }
+    }
+    s
+}
+
+fn parse_f64(text: str, fallback: f64) -> f64 {
+    try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => fallback }
+}
+
+fn parse_u64(text: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(text)? } catch { std.Malformed { .. } => fallback, std.Overflow { .. } => fallback }
+}
+
+pub fn decode(text: str) -> Option<PlayerData> {
+    let lines = text.lines()
+    if lines.len() == 0u64 { return .None }
+    if lines[0].trim() != "v2" { return .None }
+    let out = PlayerData { inv: bloodcraft.gameplay.empty_inventory() }
+    for i in 0..lines.len() {
+        let parts = lines[i].trim().split(" ")
+        if parts.len() == 0u64 { continue }
+        let tag = parts[0]
+        if tag == "pos" && parts.len() >= 6u64 {
+            out.x = bloodcraft.playerdb.parse_f64(parts[1], out.x)
+            out.y = bloodcraft.playerdb.parse_f64(parts[2], out.y)
+            out.z = bloodcraft.playerdb.parse_f64(parts[3], out.z)
+            out.yaw = bloodcraft.playerdb.parse_f64(parts[4], out.yaw.to_f64()).to_f32()
+            out.pitch = bloodcraft.playerdb.parse_f64(parts[5], out.pitch.to_f64()).to_f32()
+        } else if tag == "hp" && parts.len() >= 3u64 {
+            out.hp = bloodcraft.playerdb.parse_f64(parts[1], 20.0f64)
+            out.food = bloodcraft.playerdb.parse_u64(parts[2], 20u64)
+        } else if tag == "game" && parts.len() >= 3u64 {
+            out.gamemode = bloodcraft.playerdb.parse_u64(parts[1], 0u64).to_u8()
+            out.dimension = bloodcraft.playerdb.parse_u64(parts[2], 0u64)
+            if parts.len() >= 4u64 { out.dimension_name = parts[3].clone() }
+        } else if tag == "stats" && parts.len() >= 6u64 {
+            out.blocks_mined = bloodcraft.playerdb.parse_u64(parts[1], 0u64)
+            out.blocks_placed = bloodcraft.playerdb.parse_u64(parts[2], 0u64)
+            out.crafted = bloodcraft.playerdb.parse_u64(parts[3], 0u64)
+            out.mobs_killed = bloodcraft.playerdb.parse_u64(parts[4], 0u64)
+            out.deaths = bloodcraft.playerdb.parse_u64(parts[5], 0u64)
+        } else if tag == "slot" && parts.len() >= 4u64 {
+            let idx = bloodcraft.playerdb.parse_u64(parts[1], 999u64)
+            if idx < out.inv.len() {
+                out.inv[idx] = bloodcraft.gameplay.Stack {
+                    item: bloodcraft.playerdb.parse_u64(parts[2], 0u64),
+                    count: bloodcraft.playerdb.parse_u64(parts[3], 0u64),
+                }
+            }
+        }
+    }
+    .Some(out)
+}
+
+pub fn path_for(dir: str, username: str) -> str {
+    std.path.join(dir, "${bloodcraft.playerdb.file_name(username)}.bcp")
+}
+
+pub fn save(dir: str, username: str, d: PlayerData) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => () }
+    let path = bloodcraft.playerdb.path_for(dir, username)
+    let _ = try { std.sys.write_text(path, bloodcraft.playerdb.encode(d))? } catch { std.sys.IoError { .. } => () }
+}
+
+pub fn load(dir: str, username: str) -> Option<PlayerData> needs { std.sys.Fs } {
+    let path = bloodcraft.playerdb.path_for(dir, username)
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => return .None, std.Malformed { .. } => return .None }
+    bloodcraft.playerdb.decode(text)
+}
+
+test "player data round trips" {
+    let d = bloodcraft.playerdb.PlayerData { x: 12.5f64, y: 70.0f64, z: -4.0f64, hp: 14.5f64, food: 12u64, gamemode: 1u8, inv: bloodcraft.gameplay.empty_inventory() }
+    d.inv[36u64] = bloodcraft.gameplay.Stack { item: 7u64, count: 32u64 }
+    let text = bloodcraft.playerdb.encode(d)
+    let back = bloodcraft.playerdb.decode(text)
+    assert back is .Some(_)
+    let b = back ?? bloodcraft.playerdb.PlayerData {}
+    assert b.x == 12.5f64
+    assert b.food == 12u64
+    assert b.gamemode == 1u8
+    assert b.inv[36u64].count == 32u64
+    assert b.yaw == 0.0f32
+    assert b.dimension_name == "minecraft:overworld"
+}
+
+test "garbage player files are ignored" {
+    assert bloodcraft.playerdb.decode("nope") is .None
+    assert bloodcraft.playerdb.decode("") is .None
+    assert bloodcraft.playerdb.file_name("a/b c") == "a_b_c"
+}

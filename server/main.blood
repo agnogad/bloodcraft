@@ -55,6 +55,10 @@ pub fn serve(p: u16, registry_dir: str) -> std.sys.IoError needs { std.sys.Poll,
     let s = bloodcraft.net.Server.new()
     s.registry_dir = registry_dir.clone()
     s.world_path = std.path.join(registry_dir, "../world.bcw")
+    let cfg_path = std.sys.Env.var("BLOODCRAFT_CONFIG") ?? "bloodcraft.conf"
+    bloodcraft.config.write_default(cfg_path)
+    s.config = bloodcraft.config.load(cfg_path)
+    s.players_dir = std.path.join(registry_dir, "../players")
     bloodcraft.net.load_world(mut s)
     std.sys.Stdio.eprintln("Bloodcraft 0.2.0 — protocols ${bloodcraft.versions.OLDEST}..${bloodcraft.versions.NEWEST} (1.20.4 - 26.1)")
     std.sys.Stdio.eprintln("Listening on 0.0.0.0:$p")
@@ -81,6 +85,7 @@ pub fn serve(p: u16, registry_dir: str) -> std.sys.IoError needs { std.sys.Poll,
             }
             bloodcraft.net.apply_edits(mut s, mut mut_q)
             bloodcraft.net.broadcast_chat(mut s, mut mut_q)
+            bloodcraft.net.tick_clock(mut s, mut mut_q)
             if ticks % 10u64 == 0u64 {
                 bloodcraft.net.tick_mobs(mut s, mut mut_q)
                 bloodcraft.net.tick_crops(mut s, mut mut_q)
@@ -90,7 +95,11 @@ pub fn serve(p: u16, registry_dir: str) -> std.sys.IoError needs { std.sys.Poll,
                 bloodcraft.net.tick_keep_alive(mut s, mut mut_q)
             }
             if ticks % 100u64 == 0u64 {
+                bloodcraft.net.tick_spawning(mut s, mut mut_q)
                 bloodcraft.net.save_world(mut s)
+            }
+            if ticks % 600u64 == 0u64 {
+                bloodcraft.net.save_all_players(mut s)
             }
             .None
         } catch { err => .Some(err) }

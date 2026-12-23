@@ -1,0 +1,82 @@
+namespace bloodcraft.config
+
+// Server configuration: a small key=value file (bloodcraft.conf) with sane
+// defaults. Missing keys keep their default values, so an empty file works.
+
+pub struct Config {
+    pub motd: str = "Bloodcraft",
+    pub max_players: u64 = 20u64,
+    pub view_distance: u64 = 8u64,
+    pub difficulty: u64 = 1u64,
+    pub online_mode: bool = false,
+    pub pvp: bool = true,
+    pub hardcore: bool = false,
+    pub max_mobs: u64 = 24u64,
+    pub day_cycle: bool = true,
+    pub spawn_protection: u64 = 16u64,
+}
+
+pub fn default() -> Config {
+    Config {}
+}
+
+fn parse_bool(text: str) -> bool {
+    text == "1" || text == "true" || text == "on" || text == "yes"
+}
+
+/// Parses a key=value configuration file.
+pub fn parse(text: str) -> Config {
+    let out = bloodcraft.config.default()
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let at = try { line.find("=")? } catch { std.NotFound { .. } => continue }
+        let key = line[0u64..at].trim()
+        let value = line[at + 1u64..line.len()].trim()
+        if key == "motd" { out.motd = value.clone() }
+        else if key == "max-players" { out.max_players = bloodcraft.config.parse_u64(value, out.max_players) }
+        else if key == "view-distance" { out.view_distance = bloodcraft.config.parse_u64(value, out.view_distance) }
+        else if key == "difficulty" { out.difficulty = bloodcraft.config.parse_u64(value, out.difficulty) }
+        else if key == "online-mode" { out.online_mode = bloodcraft.config.parse_bool(value) }
+        else if key == "pvp" { out.pvp = bloodcraft.config.parse_bool(value) }
+        else if key == "hardcore" { out.hardcore = bloodcraft.config.parse_bool(value) }
+        else if key == "max-mobs" { out.max_mobs = bloodcraft.config.parse_u64(value, out.max_mobs) }
+        else if key == "day-cycle" { out.day_cycle = bloodcraft.config.parse_bool(value) }
+        else if key == "spawn-protection" { out.spawn_protection = bloodcraft.config.parse_u64(value, out.spawn_protection) }
+    }
+    out
+}
+
+fn parse_u64(text: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(text)? } catch { std.Malformed { .. } => fallback, std.Overflow { .. } => fallback }
+}
+
+/// Reads `path`; a missing or unreadable file yields defaults.
+pub fn load(path: str) -> Config needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    bloodcraft.config.parse(text)
+}
+
+/// Writes a documented default file when none exists.
+pub fn write_default(path: str) needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => true }
+    if exists { return }
+    let text = "# Bloodcraft server configuration\nmotd=Bloodcraft\nmax-players=20\nview-distance=8\ndifficulty=1\nonline-mode=false\npvp=true\nhardcore=false\nmax-mobs=24\nday-cycle=true\nspawn-protection=16\n"
+    let _ = try { std.sys.write_text(path, text.clone())? } catch { std.sys.IoError { .. } => () }
+}
+
+test "defaults parse from an empty config" {
+    let c = bloodcraft.config.parse("")
+    assert c.motd == "Bloodcraft"
+    assert c.max_players == 20u64
+    assert c.online_mode == false
+}
+
+test "keys override defaults" {
+    let c = bloodcraft.config.parse("# comment\nmotd=Hello World\nmax-players=100\nonline-mode=true\ndifficulty=3\n")
+    assert c.motd == "Hello World"
+    assert c.max_players == 100u64
+    assert c.online_mode
+    assert c.difficulty == 3u64
+}

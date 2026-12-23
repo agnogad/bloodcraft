@@ -115,18 +115,18 @@ pub fn config_disconnect(v: bloodcraft.versions.Version, reason: str) -> std.byt
 /// The join packet. `entity_id` is the player's entity id. `dimension` is the
 /// index into the dimension_type registry: 0 overworld, 2 the_end, 3 the_nether.
 pub fn play_login(v: bloodcraft.versions.Version, entity_id: i32, view_distance: u64) -> std.bytes.Bytes {
-    bloodcraft.packets.play_login_in(v, entity_id, view_distance, 0u64, "minecraft:overworld")
+    bloodcraft.packets.play_login_in(v, entity_id, view_distance, 20u64, 0u64, "minecraft:overworld")
 }
 
 /// The join packet for a specific dimension.
-pub fn play_login_in(v: bloodcraft.versions.Version, entity_id: i32, view_distance: u64, dimension: u64, dim_name: str) -> std.bytes.Bytes {
+pub fn play_login_in(v: bloodcraft.versions.Version, entity_id: i32, view_distance: u64, max_players: u64, dimension: u64, dim_name: str) -> std.bytes.Bytes {
     let w = bloodcraft.protocol.Writer.with_capacity(128u64)
     w.varint(v.play_toClient_login)
     w.i32(entity_id)
     w.bool(false)                       // isHardcore
     w.varint(1u64)                      // worldNames count
     w.str(dim_name)
-    w.varint(20u64)                     // maxPlayers
+    w.varint(max_players)               // maxPlayers
     w.varint(view_distance)             // viewDistance
     w.varint(view_distance)             // simulationDistance
     w.bool(false)                       // reducedDebugInfo
