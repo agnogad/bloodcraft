@@ -97,21 +97,22 @@ pub fn World.new() -> World {
 
 /// The encoded map_chunk packet for chunk (cx, cz) on version `v`, generated
 /// on first use and cached.
-pub fn World.chunk_packet_for(mut w: World, v: bloodcraft.versions.Version, cx: i64, cz: i64) -> Vec<u8> {
+pub fn World.chunk_packet_for(mut w: World, v: bloodcraft.versions.Version, cx: i64, cz: i64, dim: u64) -> Vec<u8> {
     let key = bloodcraft.net.pack_chunk(cx, cz)
-    if !w.chunks.contains(v.protocol) {
-        w.chunks.insert(v.protocol, Map.new())
+    let cache_key = v.protocol * 16u64 + dim
+    if !w.chunks.contains(cache_key) {
+        w.chunks.insert(cache_key, Map.new())
     }
-    let held = w.chunks.remove(v.protocol)
+    let held = w.chunks.remove(cache_key)
     let .Some(cache) = held else {
-        let pkt = bloodcraft.packets.play_map_chunk(v, cx, cz, bloodcraft.terrain.build_chunk(v, cx, cz))
+        let pkt = bloodcraft.packets.play_map_chunk_dim(v, cx, cz, dim, bloodcraft.terrain.build_chunk_dim(v, cx, cz, dim))
         return pkt.view_of().to_vec()
     }
     let mut_cache = cache
     let found = match mut_cache.lookup(key) {
         .Some(bytes) => bytes.clone(),
         .None => {
-            let pkt = bloodcraft.packets.play_map_chunk(v, cx, cz, bloodcraft.terrain.build_chunk(v, cx, cz))
+            let pkt = bloodcraft.packets.play_map_chunk_dim(v, cx, cz, dim, bloodcraft.terrain.build_chunk_dim(v, cx, cz, dim))
             let bytes = pkt.view_of().to_vec()
             if mut_cache.len() >= bloodcraft.net.CHUNK_CACHE_LIMIT {
                 mut_cache.clear()
@@ -120,7 +121,7 @@ pub fn World.chunk_packet_for(mut w: World, v: bloodcraft.versions.Version, cx: 
             bytes
         },
     }
-    w.chunks.insert(v.protocol, move mut_cache)
+    w.chunks.insert(cache_key, move mut_cache)
     found
 }
 
@@ -170,6 +171,8 @@ pub struct Server {
     players_dir: str = "data/players",
     /// World time in ticks (0..24000).
     world_time: i64 = 0i64,
+    /// Survival ticker for hunger and regeneration.
+    survival_tick: u64 = 0u64,
 }
 
 pub fn Server.new() -> Server {
@@ -433,6 +436,9 @@ pub fn drive(mut s: Server, fd: i32, mut c: Client) needs { std.sys.Fs, std.sys.
                 c.conn.crafted = pd.crafted
                 c.conn.mobs_killed = pd.mobs_killed
                 c.conn.deaths = pd.deaths
+                c.conn.xp_total = pd.xp_total
+                c.conn.xp_level = pd.xp_level
+                c.conn.xp_bar = ((pd.xp_total % 100u64).to_f64() / 100.0f64).to_f32()
                 if pd.inv.len() == 41u64 { c.conn.inv = pd.inv.clone() }
             }
             bloodcraft.conn.Conn.send_join_burst(mut c.conn)
@@ -458,6 +464,11 @@ pub fn drive(mut s: Server, fd: i32, mut c: Client) needs { std.sys.Fs, std.sys.
         for i in 0..edits.len() {
             s.pending_edits.push(edits[i])
         }
+        if c.conn.dimension_changed {
+            c.conn.dimension_changed = false
+            c.sent.clear()
+            c.conn.moved_chunk = true
+        }
         if c.conn.moved_chunk {
             c.conn.moved_chunk = false
             bloodcraft.net.stream_chunks(mut s, mut c.conn, mut c.sent)
@@ -473,6 +484,7 @@ pub fn drive(mut s: Server, fd: i32, mut c: Client) needs { std.sys.Fs, std.sys.
             if killed {
                 c.conn.send(bloodcraft.packets.play_entity_destroy(c.conn.version, target))
                 c.conn.mobs_killed += 1u64
+                bloodcraft.conn.add_xp(mut c.conn, 10u64)
                 s.kills += 1u64
             }
         }
@@ -958,7 +970,7 @@ pub fn stream_chunks(mut s: Server, mut c: bloodcraft.conn.Conn, mut sent: Set<i
             let cx = (key >> 32i64) & 0xffffffffi64
             let cz = key & 0xffffffffi64
             sent.insert(key)
-            c.send_bytes(s.world.chunk_packet_for(c.version, cx, cz))
+            c.send_bytes(s.world.chunk_packet_for(c.version, cx, cz, c.dimension))
         }
         c.send(bloodcraft.packets.play_chunk_batch_finished(c.version, fresh.len()))
     }
@@ -1243,6 +1255,33 @@ pub fn tick_keep_alive(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.
 }
 
 
+
+/// Hunger drain and natural regeneration, called once per second.
+pub fn tick_survival(mut s: Server) {
+    s.survival_tick += 1u64
+    let fds = Vec.with_capacity(s.clients.len())
+    for fd in s.clients.keys_view() { fds.push(fd) }
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        let held = s.clients.remove(fd)
+        let .Some(c) = held else { continue }
+        let mut_c = c
+        if mut_c.conn.state is .Play && !mut_c.conn.dead {
+            if s.survival_tick % 4u64 == 0u64 && mut_c.conn.food > 0u64 {
+                mut_c.conn.food -= 1u64
+            }
+            if mut_c.conn.food == 0u64 && s.survival_tick % 4u64 == 0u64 {
+                bloodcraft.conn.hurt(mut mut_c.conn, 1.0f64, "You starved to death")
+            } else if mut_c.conn.food >= 18u64 && mut_c.conn.hp < mut_c.conn.max_hp && s.survival_tick % 2u64 == 0u64 {
+                mut_c.conn.hp += 1.0f64
+                if mut_c.conn.hp > mut_c.conn.max_hp { mut_c.conn.hp = mut_c.conn.max_hp }
+                mut_c.conn.send(bloodcraft.packets.play_update_health(mut_c.conn.version, mut_c.conn.hp.to_f32()))
+            }
+        }
+        s.clients.insert(fd, move mut_c)
+    }
+}
+
 /// Saves one player's state to data/players/<name>.bcp.
 pub fn save_player(mut s: Server, c: bloodcraft.conn.Conn) needs { std.sys.Fs } {
     if c.username.is_empty() { return }
@@ -1256,7 +1295,7 @@ pub fn save_player(mut s: Server, c: bloodcraft.conn.Conn) needs { std.sys.Fs } 
         dimension: c.dimension, dimension_name: c.dimension_name.clone(),
         blocks_mined: c.blocks_mined, blocks_placed: c.blocks_placed,
         crafted: c.crafted, mobs_killed: c.mobs_killed, deaths: c.deaths,
-        inv,
+        xp_total: c.xp_total, xp_level: c.xp_level, inv,
     }
     bloodcraft.playerdb.save(s.players_dir, c.username, d)
 }

@@ -355,6 +355,10 @@ pub fn play_chunk_batch_finished(v: bloodcraft.versions.Version, batch_size: u64
 
 /// A chunk packet for the flat world at chunk (cx, cz).
 pub fn play_map_chunk(v: bloodcraft.versions.Version, cx: i64, cz: i64, sections: Vec<bloodcraft.world.Section>) -> std.bytes.Bytes {
+    bloodcraft.packets.play_map_chunk_dim(v, cx, cz, 0u64, sections)
+}
+
+pub fn play_map_chunk_dim(v: bloodcraft.versions.Version, cx: i64, cz: i64, dim: u64, sections: Vec<bloodcraft.world.Section>) -> std.bytes.Bytes {
     let biomes = bloodcraft.terrain.build_biomes(v, cx, cz)
     let body = bloodcraft.protocol.Writer.with_capacity(8192u64)
     bloodcraft.world.write_chunk_body_biomes(mut body, sections, biomes, v)

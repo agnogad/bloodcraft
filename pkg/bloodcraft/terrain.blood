@@ -133,8 +133,67 @@ fn surface_state(v: bloodcraft.versions.Version, x: i64, z: i64, h: i64) -> u64 
     v.block_grass_block
 }
 
-/// The block state at world (x, y, z), ignoring trees and buildings.
+/// Overworld block at (x, y, z); see block_at_dim for other dimensions.
 pub fn block_at(v: bloodcraft.versions.Version, x: i64, y: i64, z: i64) -> u64 {
+    bloodcraft.terrain.block_at_dim(v, x, y, z, 0u64)
+}
+
+/// Dimension-aware block lookup: 0 overworld, 3 nether, 2 end.
+pub fn block_at_dim(v: bloodcraft.versions.Version, x: i64, y: i64, z: i64, dim: u64) -> u64 {
+    if dim == 3u64 { return bloodcraft.terrain.nether_block(v, x, y, z) }
+    if dim == 2u64 { return bloodcraft.terrain.end_block(v, x, y, z) }
+    bloodcraft.terrain.overworld_block(v, x, y, z)
+}
+
+fn nether_block(v: bloodcraft.versions.Version, x: i64, y: i64, z: i64) -> u64 {
+    if y < -64i64 { return v.block_air }
+    if y == -64i64 { return v.block_bedrock }
+    if y == 127i64 { return v.block_bedrock }
+    if y > 127i64 { return v.block_air }
+    let big = bloodcraft.terrain.noise(x.to_f64(), z.to_f64(), 40.0f64)
+    let small = bloodcraft.terrain.noise(x.to_f64() + 200.0f64, z.to_f64(), 14.0f64)
+    let ground = 58i64 + (big * 16.0f64 + small * 5.0f64).to_i64()
+    let roof = 104i64 - (big * 10.0f64).to_i64()
+    let cave = bloodcraft.terrain.noise3(x.to_f64(), y.to_f64() * 1.3f64, z.to_f64(), 22.0f64) > 0.56f64
+    if y <= ground {
+        if cave && y < ground - 2i64 {
+            if y <= 31i64 { return v.block_lava }
+            return v.block_air
+        }
+        let r = bloodcraft.terrain.hash2(x * 5i64 + y, z * 11i64 + y) % 100u64
+        if y == ground && r < 8u64 { return v.block_glowstone }
+        if r < 2u64 { return v.block_glowstone }
+        return v.block_netherrack
+    }
+    if y >= roof {
+        if cave { return v.block_air }
+        return v.block_netherrack
+    }
+    if cave && y <= 31i64 { return v.block_lava }
+    if y <= 31i64 && bloodcraft.terrain.hash2(x, z) % 5u64 == 0u64 { return v.block_lava }
+    v.block_air
+}
+
+fn end_block(v: bloodcraft.versions.Version, x: i64, y: i64, z: i64) -> u64 {
+    if y < -64i64 { return v.block_air }
+    let r = (x.to_f64() * x.to_f64() + z.to_f64() * z.to_f64()).sqrt()
+    let edge = 110.0f64 + bloodcraft.terrain.noise(x.to_f64(), z.to_f64(), 70.0f64) * 30.0f64
+    if r > edge { return v.block_air }
+    let n = bloodcraft.terrain.noise(x.to_f64(), z.to_f64(), 20.0f64)
+    let top = 64.0f64 + n * 8.0f64 - r * 0.05f64
+    let bottom = 42.0f64 - n * 8.0f64 + r * 0.02f64
+    let yf = y.to_f64()
+    if yf > top { return v.block_air }
+    if yf < bottom { return v.block_air }
+    // Obsidian pillars in a ring around the centre.
+    let pr = (r - 40.0f64).abs()
+    if pr < 2.5f64 && bloodcraft.terrain.hash2(x / 8i64, z / 8i64) % 3u64 == 0u64 && yf > top && y < 82i64 {
+        return v.block_obsidian
+    }
+    v.block_end_stone
+}
+
+fn overworld_block(v: bloodcraft.versions.Version, x: i64, y: i64, z: i64) -> u64 {
     let h = bloodcraft.terrain.height_at(x, z)
     if y < -64i64 { return v.block_air }
     if y == -64i64 { return v.block_bedrock }
@@ -192,8 +251,14 @@ fn place_trees(v: bloodcraft.versions.Version, cx: i64, cz: i64, mut extras: Map
             if x < x0 + 3i64 || x > x0 + 18i64 || z < z0 + 3i64 || z > z0 + 18i64 { continue }
             if bloodcraft.terrain.is_cave(x, h, z) { continue }
             let trunk = 4u64 + (bloodcraft.terrain.hash2(x, z) % 3u64)
+            let log_state = if biome == v.biome_snowy_plains || biome == v.biome_taiga { v.block_spruce_log }
+                else if biome == v.biome_forest && bloodcraft.terrain.hash2(x + 3i64, z) % 2u64 == 0u64 { v.block_birch_log }
+                else { v.block_oak_log }
+            let leaf_state = if biome == v.biome_snowy_plains || biome == v.biome_taiga { v.block_spruce_leaves }
+                else if log_state == v.block_birch_log { v.block_birch_leaves }
+                else { v.block_oak_leaves }
             for ty in 1..=trunk.to_i64() {
-                bloodcraft.terrain.set_extra(mut extras, cx, cz, x, h + ty, z, v.block_oak_log)
+                bloodcraft.terrain.set_extra(mut extras, cx, cz, x, h + ty, z, log_state)
             }
             let top = h + trunk.to_i64()
             for ly in -1..=1i64 {
@@ -201,7 +266,7 @@ fn place_trees(v: bloodcraft.versions.Version, cx: i64, cz: i64, mut extras: Map
                     for lx in -2..=2i64 {
                         if lx == 0i64 && lz == 0i64 && ly < 2i64 { continue }
                         if lx.abs() == 2i64 && lz.abs() == 2i64 && (ly == 1i64 || bloodcraft.terrain.hash2(x + lx, z + lz) % 2u64 == 0u64) { continue }
-                        bloodcraft.terrain.set_extra(mut extras, cx, cz, x + lx, top + ly, z + lz, v.block_oak_leaves)
+                        bloodcraft.terrain.set_extra(mut extras, cx, cz, x + lx, top + ly, z + lz, leaf_state)
                     }
                 }
             }
@@ -222,11 +287,41 @@ fn place_structures(v: bloodcraft.versions.Version, cx: i64, cz: i64, mut extras
     for rz in rz0..=rz1 {
         for rx in rx0..=rx1 {
             let roll = bloodcraft.terrain.hash2(rx * 13i64 + 7i64, rz * 29i64 + 11i64) % 3u64
-            if roll != 0u64 { continue }
             let bx = rx * 96i64 + 48i64
             let bz = rz * 96i64 + 48i64
             let h = bloodcraft.terrain.height_at(bx, bz)
             if h <= bloodcraft.terrain.SEA_LEVEL + 1i64 { continue }
+            if roll == 1u64 {
+                // Ruined portal: obsidian frame with netherrack and a chest.
+                for py in 0..5i64 {
+                    for px in -2i64..=2i64 {
+                        if px == 0i64 && py > 0i64 && py < 4i64 { continue }
+                        let state = if py == 1i64 && px.abs() == 1i64 { v.block_netherrack } else { v.block_obsidian }
+                        bloodcraft.terrain.set_extra(mut extras, cx, cz, bx + px, h + 1i64 + py, bz, state)
+                    }
+                }
+                bloodcraft.terrain.set_extra(mut extras, cx, cz, bx + 3i64, h + 2i64, bz, v.block_chest)
+                bloodcraft.terrain.set_extra(mut extras, cx, cz, bx - 3i64, h + 2i64, bz, v.block_torch)
+                continue
+            }
+            if roll == 2u64 {
+                // Stone watchtower with a lit top.
+                for py in 1i64..=7i64 {
+                    for pz in -2i64..=2i64 {
+                        for px in -2i64..=2i64 {
+                            let edge = px.abs() == 2i64 || pz.abs() == 2i64 || py == 7i64
+                            if edge {
+                                let corner = px.abs() == 2i64 && pz.abs() == 2i64
+                                let state = if corner { v.block_oak_log } else if py == 7i64 { v.block_stone_bricks } else { v.block_cobblestone }
+                                bloodcraft.terrain.set_extra(mut extras, cx, cz, bx + px, h + py, bz + pz, state)
+                            }
+                        }
+                    }
+                }
+                bloodcraft.terrain.set_extra(mut extras, cx, cz, bx, h + 2i64, bz, v.block_ladder)
+                bloodcraft.terrain.set_extra(mut extras, cx, cz, bx, h + 7i64, bz, v.block_torch)
+                continue
+            }
             // A 7x7 hut with a floor, four walls, a roof and furniture.
             for dz in -3i64..=3i64 {
                 for dx in -3i64..=3i64 {
@@ -259,8 +354,46 @@ fn place_structures(v: bloodcraft.versions.Version, cx: i64, cz: i64, mut extras
     }
 }
 
-/// Builds the 24 sections of the chunk at (cx, cz) for version `v`.
+/// Builds overworld chunk sections.
 pub fn build_chunk(v: bloodcraft.versions.Version, cx: i64, cz: i64) -> Vec<bloodcraft.world.Section> {
+    bloodcraft.terrain.build_chunk_dim(v, cx, cz, 0u64)
+}
+
+/// Dimension-aware chunk builder: 0 overworld, 3 nether, 2 end.
+pub fn build_chunk_dim(v: bloodcraft.versions.Version, cx: i64, cz: i64, dim: u64) -> Vec<bloodcraft.world.Section> {
+    if dim == 3u64 { return bloodcraft.terrain.build_plain_dim(v, cx, cz, 3u64) }
+    if dim == 2u64 { return bloodcraft.terrain.build_plain_dim(v, cx, cz, 2u64) }
+    bloodcraft.terrain.build_overworld_chunk(v, cx, cz)
+}
+
+fn build_plain_dim(v: bloodcraft.versions.Version, cx: i64, cz: i64, dim: u64) -> Vec<bloodcraft.world.Section> {
+    let out = Vec.with_capacity(bloodcraft.world.SECTIONS)
+    for s in 0..bloodcraft.world.SECTIONS {
+        let y0 = bloodcraft.world.MIN_Y + (s * 16u64).to_i64()
+        let palette = Vec.with_capacity(16u64)
+        let cells = Vec.with_capacity(4096u64)
+        for dy in 0..16u64 {
+            let y = y0 + dy.to_i64()
+            for dz in 0..16u64 {
+                for dx in 0..16u64 {
+                    let wx = cx * 16i64 + dx.to_i64()
+                    let wz = cz * 16i64 + dz.to_i64()
+                    let state = bloodcraft.terrain.block_at_dim(v, wx, y, wz, dim)
+                    let idx = bloodcraft.terrain.palette_index(mut palette, state)
+                    cells.push(idx)
+                }
+            }
+        }
+        if palette.len() == 1u64 {
+            out.push(bloodcraft.world.Section.Single { state: palette[0] })
+        } else {
+            out.push(bloodcraft.world.Section.Mixed { palette, cells })
+        }
+    }
+    out
+}
+
+fn build_overworld_chunk(v: bloodcraft.versions.Version, cx: i64, cz: i64) -> Vec<bloodcraft.world.Section> {
     let heights = Vec.with_capacity(256u64)
     for dz in 0..16u64 {
         for dx in 0..16u64 {
@@ -403,6 +536,16 @@ test "caves carve air underground" {
         continue(i + 1i64, hit2)
     }
     assert found
+}
+
+test "nether and end use their own blocks" {
+    let v = bloodcraft.versions.of(769u64)
+    let nether = bloodcraft.terrain.block_at_dim(v, 0i64, 60i64, 0i64, 3u64)
+    let end = bloodcraft.terrain.block_at_dim(v, 0i64, 60i64, 0i64, 2u64)
+    assert nether == v.block_netherrack || nether == v.block_lava || nether == v.block_air
+    assert end == v.block_end_stone || end == v.block_air || end == v.block_obsidian
+    let s3 = bloodcraft.terrain.build_chunk_dim(v, 0i64, 0i64, 3u64)
+    assert s3.len() == 24u64
 }
 
 test "chunk extras place at least one tree or structure" {

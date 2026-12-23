@@ -109,6 +109,10 @@ pub struct Conn {
     server_view_distance: u64 = 8u64,
     player_count: u64 = 0u64,
     save_requested: bool = false,
+    dimension_changed: bool = false,
+    xp_total: u64 = 0u64,
+    xp_level: u64 = 0u64,
+    xp_bar: f32 = 0.0f32,
     needs_encryption_begin: bool = false,
     needs_verify: bool = false,
     enc_secret_raw: Vec<u8> = Vec.new(),
@@ -433,6 +437,7 @@ fn on_block_dig(mut c: Conn, mut r: bloodcraft.protocol.Reader) {
     if status == 2u64 || status == 0u64 || status == 3u64 {
         c.edits.push(BlockEdit { x, y, z, state: bloodcraft.world.AIR })
         c.blocks_mined += 1u64
+        bloodcraft.conn.add_xp(mut c, 1u64)
         if c.gamemode == 0u8 {
             let v = c.version
             let base = bloodcraft.terrain.block_at(v, x, y, z)
@@ -568,6 +573,7 @@ fn run_command(mut c: Conn, cmd: str) {
         } else {
             bloodcraft.gameplay.add_item(mut c.inv, out.item, out.count)
             c.crafted += 1u64
+            bloodcraft.conn.add_xp(mut c, 3u64)
             bloodcraft.conn.sync_inventory(mut c)
             c.chat_out.push("Crafted ${out.count} x $recipe")
         }
@@ -606,8 +612,59 @@ fn run_command(mut c: Conn, cmd: str) {
     } else if cmd == "save" {
         c.save_requested = true
         c.chat_out.push("Saving world and players")
+    } else if cmd.starts_with("xp ") {
+        let n = bloodcraft.conn.parse_num(cmd[3u64..cmd.len()]).to_u64()
+        bloodcraft.conn.add_xp(mut c, n)
+        c.chat_out.push("Gave $n experience")
+    } else if cmd.starts_with("difficulty ") {
+        let d = bloodcraft.conn.parse_num(cmd[11u64..cmd.len()]).to_u64()
+        if d > 3u64 {
+            c.chat_out.push("Difficulty must be 0-3")
+        } else {
+            c.difficulty = d
+            c.send(bloodcraft.packets.play_difficulty(c.version, d.to_u8(), false))
+            c.chat_out.push("Difficulty set to $d")
+        }
+    } else if cmd.starts_with("me ") {
+        c.chat_out.push("* ${c.username} ${cmd[3u64..cmd.len()]}")
+    } else if cmd.starts_with("setblock ") {
+        let parts = cmd[9u64..cmd.len()].trim().split(" ")
+        if parts.len() >= 4u64 {
+            let x = bloodcraft.conn.parse_num(parts[0]).to_i64()
+            let y = bloodcraft.conn.parse_num(parts[1]).to_i64()
+            let z = bloodcraft.conn.parse_num(parts[2]).to_i64()
+            let st = bloodcraft.conn.block_by_name(c.version, parts[3])
+            c.edits.push(bloodcraft.conn.BlockEdit { x, y, z, state: st })
+            c.chat_out.push("Set block at $x $y $z")
+        } else {
+            c.chat_out.push("Usage: /setblock x y z block")
+        }
+    } else if cmd.starts_with("fill ") {
+        let parts = cmd[5u64..cmd.len()].trim().split(" ")
+        if parts.len() >= 7u64 {
+            let x1 = bloodcraft.conn.parse_num(parts[0]).to_i64()
+            let y1 = bloodcraft.conn.parse_num(parts[1]).to_i64()
+            let z1 = bloodcraft.conn.parse_num(parts[2]).to_i64()
+            let x2 = bloodcraft.conn.parse_num(parts[3]).to_i64()
+            let y2 = bloodcraft.conn.parse_num(parts[4]).to_i64()
+            let z2 = bloodcraft.conn.parse_num(parts[5]).to_i64()
+            let st = bloodcraft.conn.block_by_name(c.version, parts[6])
+            let count = 0u64
+            for y in y1..=y2 {
+                for z in z1..=z2 {
+                    for x in x1..=x2 {
+                        if count >= 512u64 { break }
+                        c.edits.push(bloodcraft.conn.BlockEdit { x, y, z, state: st })
+                        count += 1u64
+                    }
+                }
+            }
+            c.chat_out.push("Filled $count blocks")
+        } else {
+            c.chat_out.push("Usage: /fill x1 y1 z1 x2 y2 z2 block")
+        }
     } else if cmd == "stats" {
-        c.chat_out.push("Stats: mined=${c.blocks_mined} placed=${c.blocks_placed} crafted=${c.crafted} deaths=${c.deaths}")
+        c.chat_out.push("Stats: mined=${c.blocks_mined} placed=${c.blocks_placed} crafted=${c.crafted} deaths=${c.deaths} xp=${c.xp_total} level=${c.xp_level}")
     } else if cmd == "advancements" {
         c.send(bloodcraft.packets.play_advancements(c.version))
         c.chat_out.push("Advancements updated")
@@ -808,6 +865,7 @@ pub fn change_dimension(mut c: Conn, which: str) {
     }
     c.dimension = dim
     c.dimension_name = name.clone()
+    c.dimension_changed = true
     c.send(bloodcraft.packets.play_respawn(c.version, dim, name))
     let spawn_y = bloodcraft.terrain.height_at(0i64, 0i64) + 1i64
     bloodcraft.conn.teleport(mut c, 0.5f64, spawn_y.to_f64(), 0.5f64)
@@ -873,6 +931,73 @@ pub fn give_starter_items(mut c: Conn) {
     c.inv[11u64] = bloodcraft.gameplay.Stack { item: v.item_wheat_seeds, count: 16u64 }
     c.inv[12u64] = bloodcraft.gameplay.Stack { item: v.item_torch, count: 16u64 }
     bloodcraft.conn.sync_inventory(mut c)
+}
+
+
+/// Grants experience, levels every 100 points and updates the client bar.
+pub fn add_xp(mut c: Conn, amount: u64) {
+    c.xp_total += amount
+    c.xp_level = c.xp_total / 100u64
+    c.xp_bar = ((c.xp_total % 100u64).to_f64() / 100.0f64).to_f32()
+    c.send(bloodcraft.packets.play_experience(c.version, c.xp_bar, c.xp_level, c.xp_total))
+}
+
+/// Maps a block name to the version's block state id.
+fn block_by_name(v: bloodcraft.versions.Version, name: str) -> u64 {
+    if name == "air" { v.block_air }
+    else if name == "stone" { v.block_stone }
+    else if name == "grass_block" || name == "grass" { v.block_grass_block }
+    else if name == "dirt" { v.block_dirt }
+    else if name == "cobblestone" { v.block_cobblestone }
+    else if name == "oak_planks" || name == "planks" { v.block_oak_planks }
+    else if name == "oak_log" || name == "log" { v.block_oak_log }
+    else if name == "oak_leaves" || name == "leaves" { v.block_oak_leaves }
+    else if name == "sand" { v.block_sand }
+    else if name == "gravel" { v.block_gravel }
+    else if name == "water" { v.block_water }
+    else if name == "lava" { v.block_lava }
+    else if name == "bedrock" { v.block_bedrock }
+    else if name == "crafting_table" { v.block_crafting_table }
+    else if name == "chest" { v.block_chest }
+    else if name == "furnace" { v.block_furnace }
+    else if name == "torch" { v.block_torch }
+    else if name == "glass" { v.block_glass }
+    else if name == "redstone_block" { v.block_redstone_block }
+    else if name == "redstone_lamp" { v.block_redstone_lamp }
+    else if name == "redstone_wire" { v.block_redstone_wire }
+    else if name == "redstone_torch" { v.block_redstone_torch }
+    else if name == "lever" { v.block_lever }
+    else if name == "obsidian" { v.block_obsidian }
+    else if name == "netherrack" { v.block_netherrack }
+    else if name == "end_stone" { v.block_end_stone }
+    else if name == "stone_bricks" { v.block_stone_bricks }
+    else if name == "bricks" { v.block_bricks }
+    else if name == "bookshelf" { v.block_bookshelf }
+    else if name == "enchanting_table" { v.block_enchanting_table }
+    else if name == "anvil" { v.block_anvil }
+    else if name == "brewing_stand" { v.block_brewing_stand }
+    else if name == "hay_block" { v.block_hay_block }
+    else if name == "pumpkin" { v.block_pumpkin }
+    else if name == "melon" { v.block_melon }
+    else if name == "glowstone" { v.block_glowstone }
+    else if name == "snow_block" { v.block_snow_block }
+    else if name == "ice" { v.block_ice }
+    else if name == "clay" { v.block_clay }
+    else if name == "iron_block" { v.block_iron_block }
+    else if name == "gold_block" { v.block_gold_block }
+    else if name == "diamond_block" { v.block_diamond_block }
+    else if name == "coal_block" { v.block_coal_block }
+    else if name == "redstone_ore" { v.block_redstone_ore }
+    else if name == "gold_ore" { v.block_gold_ore }
+    else if name == "diamond_ore" { v.block_diamond_ore }
+    else if name == "lapis_ore" { v.block_lapis_ore }
+    else if name == "birch_log" { v.block_birch_log }
+    else if name == "birch_leaves" { v.block_birch_leaves }
+    else if name == "spruce_log" { v.block_spruce_log }
+    else if name == "spruce_leaves" { v.block_spruce_leaves }
+    else if name == "wheat" { v.block_wheat }
+    else if name == "farmland" { v.block_farmland }
+    else { v.block_stone }
 }
 
 /// Public wrapper so the server can resync inventory slots after container moves.

@@ -130,6 +130,78 @@ pub fn craft(mut inv: Vec<Stack>, v: bloodcraft.versions.Version, recipe: str) -
         if !bloodcraft.gameplay.remove_item(mut inv, v.item_stick, 3u64) { return Stack { item: 0u64, count: 0u64 } }
         return Stack { item: v.item_bow, count: 1u64 }
     }
+    if recipe == "stone_pickaxe" {
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_cobblestone, 3u64) { return Stack { item: 0u64, count: 0u64 } }
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_stick, 2u64) { return Stack { item: 0u64, count: 0u64 } }
+        return Stack { item: v.item_stone_pickaxe, count: 1u64 }
+    }
+    if recipe == "stone_sword" {
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_cobblestone, 2u64) { return Stack { item: 0u64, count: 0u64 } }
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_stick, 1u64) { return Stack { item: 0u64, count: 0u64 } }
+        return Stack { item: v.item_stone_sword, count: 1u64 }
+    }
+    if recipe == "stone_axe" {
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_cobblestone, 3u64) { return Stack { item: 0u64, count: 0u64 } }
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_stick, 2u64) { return Stack { item: 0u64, count: 0u64 } }
+        return Stack { item: v.item_stone_axe, count: 1u64 }
+    }
+    if recipe == "iron_axe" {
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_iron_ingot, 3u64) { return Stack { item: 0u64, count: 0u64 } }
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_stick, 2u64) { return Stack { item: 0u64, count: 0u64 } }
+        return Stack { item: v.item_iron_axe, count: 1u64 }
+    }
+    if recipe == "iron_shovel" {
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_iron_ingot, 1u64) { return Stack { item: 0u64, count: 0u64 } }
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_stick, 2u64) { return Stack { item: 0u64, count: 0u64 } }
+        return Stack { item: v.item_iron_shovel, count: 1u64 }
+    }
+    if recipe == "diamond_pickaxe" {
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_diamond, 3u64) { return Stack { item: 0u64, count: 0u64 } }
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_stick, 2u64) { return Stack { item: 0u64, count: 0u64 } }
+        return Stack { item: v.item_diamond_pickaxe, count: 1u64 }
+    }
+    if recipe == "diamond_sword" {
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_diamond, 2u64) { return Stack { item: 0u64, count: 0u64 } }
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_stick, 1u64) { return Stack { item: 0u64, count: 0u64 } }
+        return Stack { item: v.item_diamond_sword, count: 1u64 }
+    }
+    if recipe == "diamond_axe" {
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_diamond, 3u64) { return Stack { item: 0u64, count: 0u64 } }
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_stick, 2u64) { return Stack { item: 0u64, count: 0u64 } }
+        return Stack { item: v.item_diamond_axe, count: 1u64 }
+    }
+    if recipe == "golden_sword" {
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_gold_ingot, 2u64) { return Stack { item: 0u64, count: 0u64 } }
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_stick, 1u64) { return Stack { item: 0u64, count: 0u64 } }
+        return Stack { item: v.item_golden_sword, count: 1u64 }
+    }
+    if recipe == "chest" {
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_oak_planks, 8u64) { return Stack { item: 0u64, count: 0u64 } }
+        return Stack { item: v.item_chest, count: 1u64 }
+    }
+    if recipe == "furnace" {
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_cobblestone, 8u64) { return Stack { item: 0u64, count: 0u64 } }
+        return Stack { item: v.item_furnace, count: 1u64 }
+    }
+    if recipe == "bookshelf" {
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_oak_planks, 6u64) { return Stack { item: 0u64, count: 0u64 } }
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_book, 3u64) { return Stack { item: 0u64, count: 0u64 } }
+        return Stack { item: v.item_bookshelf, count: 1u64 }
+    }
+    if recipe == "cookie" {
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_wheat, 2u64) { return Stack { item: 0u64, count: 0u64 } }
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_sugar, 1u64) { return Stack { item: 0u64, count: 0u64 } }
+        return Stack { item: v.item_cookie, count: 8u64 }
+    }
+    if recipe == "paper" {
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_sugar_cane, 3u64) { return Stack { item: 0u64, count: 0u64 } }
+        return Stack { item: v.item_paper, count: 3u64 }
+    }
+    if recipe == "book" {
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_paper, 3u64) { return Stack { item: 0u64, count: 0u64 } }
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_leather, 1u64) { return Stack { item: 0u64, count: 0u64 } }
+        return Stack { item: v.item_book, count: 1u64 }
+    }
     Stack { item: 0u64, count: 0u64 }
 }
 

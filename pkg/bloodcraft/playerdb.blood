@@ -19,6 +19,8 @@ pub struct PlayerData {
     pub crafted: u64 = 0u64,
     pub mobs_killed: u64 = 0u64,
     pub deaths: u64 = 0u64,
+    pub xp_total: u64 = 0u64,
+    pub xp_level: u64 = 0u64,
     pub inv: Vec<bloodcraft.gameplay.Stack> = Vec.new(),
 }
 
@@ -39,6 +41,7 @@ pub fn encode(d: PlayerData) -> str {
     s.push("hp ${d.hp} ${d.food}\n")
     s.push("game ${d.gamemode} ${d.dimension} ${d.dimension_name}\n")
     s.push("stats ${d.blocks_mined} ${d.blocks_placed} ${d.crafted} ${d.mobs_killed} ${d.deaths}\n")
+    s.push("xp ${d.xp_total} ${d.xp_level}\n")
     for i in 0..d.inv.len() {
         let st = d.inv[i]
         if st.count > 0u64 && st.item != 0u64 {
@@ -84,6 +87,9 @@ pub fn decode(text: str) -> Option<PlayerData> {
             out.crafted = bloodcraft.playerdb.parse_u64(parts[3], 0u64)
             out.mobs_killed = bloodcraft.playerdb.parse_u64(parts[4], 0u64)
             out.deaths = bloodcraft.playerdb.parse_u64(parts[5], 0u64)
+        } else if tag == "xp" && parts.len() >= 3u64 {
+            out.xp_total = bloodcraft.playerdb.parse_u64(parts[1], 0u64)
+            out.xp_level = bloodcraft.playerdb.parse_u64(parts[2], 0u64)
         } else if tag == "slot" && parts.len() >= 4u64 {
             let idx = bloodcraft.playerdb.parse_u64(parts[1], 999u64)
             if idx < out.inv.len() {

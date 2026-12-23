@@ -6,7 +6,7 @@
 No Java. No JVM. No garbage collector. One binary, one non-blocking poll loop, eleven protocol versions on the same port.
 
 [![Protocols](https://img.shields.io/badge/protocols-765–775%20(11%20versions)-ff3b5c?style=flat-square)](https://github.com/anomalyco/blood)
-[![Tests](https://img.shields.io/badge/tests-57%20passing-brightgreen?style=flat-square)](#verification)
+[![Tests](https://img.shields.io/badge/tests-58%20passing-brightgreen?style=flat-square)](#verification)
 [![RSS](https://img.shields.io/badge/idle%20RSS-2.5%20MiB-ff8a5c?style=flat-square)](#benchmarks)
 [![Startup](https://img.shields.io/badge/startup-2.4%20ms-ff3b5c?style=flat-square)](#benchmarks)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](#license)
@@ -61,27 +61,27 @@ Measured on this machine — Linux x86-64, Blood 0.0.20.
 - **Deterministic terrain** — value-noise heightmap with rolling hills and ridged mountains.
 - **9 biomes** — plains, forest, jungle, desert, snowy plains, windswept hills, ocean, beach, taiga — encoded per 4×4×4 biome cell.
 - **3D-noise caves** carved underground.
-- **Oak trees** that cross chunk borders without seams.
-- **Village huts** with crafting tables, chests, furnaces and torches.
-- **Ore veins** — coal and iron scattered by coordinate hash.
-- **Block editing + persistence** — dig/place broadcast to all players and saved to `data/world.bcw` in the compact BCW1 format.
+- **Biome trees** — oak, birch and spruce that cross chunk borders without seams.
+- **Structures** — village huts with crafting tables, chests, furnaces and torches, ruined nether portals and stone watchtowers.
+- **Ore veins** — coal, iron, gold, diamond, lapis and redstone scattered by coordinate hash.
+- **Block editing + persistence** — dig/place broadcast to all players and saved to `data/world.bcw` in the compact BCW1 format; `/setblock` and `/fill` for creative building.
 
 ### Gameplay
 
 - **Mobs & AI** — zombie, skeleton, creeper, spider, cow, pig, sheep, chicken. Hostile mobs chase and hit players; creepers explode; animals flee when hurt; dead mobs respawn.
 - **Player health** — health, food, fall damage, void damage, mob attacks, death screen and respawn.
-- **Inventory & crafting** — 41-slot player inventory, item stacks, crafting recipes (planks, sticks, crafting table, torches, tools, bread, bow), furnace smelting, block drops, `/give` and creative slot sync.
+- **Inventory & crafting** — 41-slot inventory, expanded recipe set (tools, armor, furniture, food, books, paper), furnace smelting, block drops, `/give` and creative slot sync.
 - **Containers** — chest, crafting-table and furnace windows with item transfer.
 - **Farming** — wheat planting, growth timer and ripe stages.
 - **Redstone** — redstone blocks, torches and levers power adjacent lamps.
-- **Advancements & statistics** — advancement tree and statistics screen.
+- **Experience** — XP bar, levels every 100 points, gain from mining, crafting and mob kills, `/xp`.
 - **Maps** — 128×128 filled-map packet.
-- **Chat & commands** — broadcast chat plus `/help`, `/list`, `/pos`, `/spawn`, `/time`, `/gamemode`, `/dimension`, `/give`, `/heal`, `/damage`, `/kill`, `/craft`, `/smelt`, `/map`, `/stats`, `/advancements`, `/chest`, `/seed`, `/tp`, `/summon`, `/weather`, `/clear`, `/tps`, `/save`.
-- **Dimensions** — overworld, nether and the end via respawn packets.
+- **Chat & commands** — broadcast chat plus `/help`, `/list`, `/pos`, `/spawn`, `/time`, `/gamemode`, `/dimension`, `/give`, `/heal`, `/damage`, `/kill`, `/craft`, `/smelt`, `/map`, `/stats`, `/advancements`, `/chest`, `/seed`, `/tp`, `/summon`, `/weather`, `/clear`, `/tps`, `/save`, `/xp`, `/difficulty`, `/me`, `/setblock`, `/fill`.
+- **Dimensions** — real dimension-aware generation: overworld biomes/caves/villages, nether caverns with lava seas and glowstone, and floating end islands with obsidian pillars; chunks are re-streamed on dimension change.
 - **UI packets** — title cards, sidebar scoreboard, boss bar, sound effects, live tab-list header with player count and world clock.
 - **Day/night & weather** — ticking world clock, per-second time sync, `/weather clear|rain`.
 - **Natural spawning** — mob cap from config, biome-appropriate animals by day and hostiles at night, far-away despawn.
-- **Food** — right-click eating with health and hunger restoration for apples, bread, cooked beef, golden apples and rotten flesh.
+- **Food & survival** — right-click eating for all food items, hunger drain, starvation damage and natural regeneration.
 - **Player persistence** — position, health, gamemode, dimension, inventory and statistics saved per player to `data/players/<name>.bcp`.
 - **Config file** — `bloodcraft.conf` controls MOTD, max players, view distance, difficulty, PvP, hardcore, online mode, mob cap, day cycle and spawn protection.
 - **Redstone wire** — flood-fill power propagation from blocks, torches and levers through wire to adjacent lamps.
@@ -143,7 +143,7 @@ bloodcraft/
 
 ```bash
 blood check
-blood test                        # 57 unit tests
+blood test                        # 58 unit tests
 blood build bloodcraft_server.main -o ./bloodcraft
 
 BLOODCRAFT_PORT=25565 BLOODCRAFT_DATA=data/registry ./bloodcraft
@@ -183,7 +183,7 @@ spawn-protection=16
 ## Verification
 
 ```bash
-blood test                              # 57 unit tests
+blood test                              # 58 unit tests
 node tools/multi_client.js 25599        # every protocol version, full handshake
 node tools/play_client.js 25599 1.21.4
 node tools/stream_client.js 25599 1.21.4
@@ -197,7 +197,7 @@ Latest results:
 
 | Check | Result |
 |---|---|
-| Unit tests | **57 / 57 PASS** |
+| Unit tests | **58 / 58 PASS** |
 | Multi-version handshake | **11 / 11 PASS** |
 | Chat / commands / dig / place | **PLAY PASS** |
 | Chunk streaming | **STREAM PASS** — 25 → 35 chunks, 10 unloaded |

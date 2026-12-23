@@ -86,6 +86,9 @@ pub fn serve(p: u16, registry_dir: str) -> std.sys.IoError needs { std.sys.Poll,
             bloodcraft.net.apply_edits(mut s, mut mut_q)
             bloodcraft.net.broadcast_chat(mut s, mut mut_q)
             bloodcraft.net.tick_clock(mut s, mut mut_q)
+            if ticks % 20u64 == 0u64 {
+                bloodcraft.net.tick_survival(mut s)
+            }
             if ticks % 10u64 == 0u64 {
                 bloodcraft.net.tick_mobs(mut s, mut mut_q)
                 bloodcraft.net.tick_crops(mut s, mut mut_q)
