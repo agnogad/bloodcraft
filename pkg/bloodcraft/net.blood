@@ -173,6 +173,17 @@ pub struct Server {
     world_time: i64 = 0i64,
     /// Survival ticker for hunger and regeneration.
     survival_tick: u64 = 0u64,
+    /// In-flight arrows.
+    arrows: Vec<bloodcraft.combat.Arrow>,
+    /// Next arrow entity id.
+    next_arrow_id: i32 = 5000i32,
+    /// Primed TNT blocks: packed position -> detonation tick.
+    tnt: Map<i64, u64>,
+    /// Administration lists.
+    ops: Set<str>,
+    whitelist: Set<str>,
+    banned: Set<str>,
+    whitelist_on: bool = false,
 }
 
 pub fn Server.new() -> Server {
@@ -186,6 +197,11 @@ pub fn Server.new() -> Server {
         containers: Map.new(),
         crops: Map.new(),
         config: bloodcraft.config.default(),
+        arrows: Vec.new(),
+        tnt: Map.new(),
+        ops: Set.new(),
+        whitelist: Set.new(),
+        banned: Set.new(),
     }
 }
 
@@ -419,6 +435,13 @@ pub fn drive(mut s: Server, fd: i32, mut c: Client) needs { std.sys.Fs, std.sys.
         }
         if c.conn.needs_join {
             c.conn.needs_join = false
+            c.conn.is_op = s.ops.contains(c.conn.username)
+            let blocked = s.banned.contains(c.conn.username) || (s.whitelist_on && !s.whitelist.contains(c.conn.username) && !c.conn.is_op)
+            if blocked {
+                c.conn.send(bloodcraft.packets.play_kick(c.conn.version, "You are not allowed to join this server"))
+                c.conn.closed = true
+                break
+            }
             let saved = bloodcraft.playerdb.load(s.players_dir, c.conn.username)
             if saved is .Some(pd) {
                 c.conn.x = pd.x
@@ -458,7 +481,12 @@ pub fn drive(mut s: Server, fd: i32, mut c: Client) needs { std.sys.Fs, std.sys.
         }
         let lines = c.conn.take_chat()
         for i in 0..lines.len() {
-            s.pending_chat.push(lines[i].clone())
+            let line = lines[i]
+            if line.starts_with("ADMIN:") {
+                bloodcraft.net.handle_admin(mut s, mut c.conn, line)
+            } else {
+                s.pending_chat.push(line.clone())
+            }
         }
         let edits = c.conn.take_edits()
         for i in 0..edits.len() {
@@ -476,6 +504,10 @@ pub fn drive(mut s: Server, fd: i32, mut c: Client) needs { std.sys.Fs, std.sys.
         if c.conn.moved {
             c.conn.moved = false
             bloodcraft.net.broadcast_move(mut s, fd, c.conn.entity_id, c.conn.x, c.conn.y, c.conn.z, c.conn.yaw, c.conn.pitch)
+        }
+        if c.conn.shoot_arrow {
+            c.conn.shoot_arrow = false
+            bloodcraft.net.spawn_arrow(mut s, c.conn)
         }
         if c.conn.attacked != 0i32 {
             let target = c.conn.attacked
@@ -1108,6 +1140,7 @@ pub fn apply_edits(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll
         s.world.overrides.insert(key, e.state)
         let v = bloodcraft.versions.newest()
         if e.state == v.block_wheat { s.crops.insert(key, 0u64) }
+        if e.state == v.block_tnt { s.tnt.insert(key, s.tick + 8u64) }
         if e.state == v.block_chest || e.state == v.block_furnace || e.state == v.block_crafting_table {
             if !s.containers.contains(key) {
                 let inv = Vec.with_capacity(27u64)
@@ -1256,6 +1289,170 @@ pub fn tick_keep_alive(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.
 
 
 
+
+/// Spawns an arrow from the player's eye in the looking direction.
+pub fn spawn_arrow(mut s: Server, c: bloodcraft.conn.Conn) {
+    let id = s.next_arrow_id
+    s.next_arrow_id += 1i32
+    let a = bloodcraft.combat.spawn(id, c.entity_id, c.x, c.y, c.z, c.yaw, c.pitch)
+    s.arrows.push(a)
+    let fds = Vec.with_capacity(s.clients.len())
+    for fd in s.clients.keys_view() { fds.push(fd) }
+    for i in 0..fds.len() {
+        let held = s.clients.remove(fds[i])
+        let .Some(c) = held else { continue }
+        let mut_c = c
+        if mut_c.conn.state is .Play {
+            let v = mut_c.conn.version
+            mut_c.conn.send(bloodcraft.packets.play_spawn_entity(v, id, 0x4152524F00000000u64 + id.to_u64(), id.to_u64(), v.entity_arrow, a.x, a.y, a.z, 0.0f32, 0.0f32))
+        }
+        s.clients.insert(fds[i], move mut_c)
+    }
+}
+
+/// Advances arrows, checks mob/player hits, and broadcasts movement.
+pub fn tick_projectiles(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+    if s.arrows.len() == 0u64 { return }
+    let alive = Vec.with_capacity(s.arrows.len())
+    let dead_ids = Vec.with_capacity(8u64)
+    let damages = Vec.with_capacity(8u64)
+    for i in 0..s.arrows.len() {
+        let a = s.arrows[i]
+        bloodcraft.combat.step(mut a)
+        let hit = loop (j: u64 = 0u64, found: bool = false) {
+            if j >= s.mobs.len() { break found }
+            let m = s.mobs[j]
+            if m.hp > 0i64 && bloodcraft.combat.hits(a, m.x, m.y, m.z) {
+                let mut_hm = m
+                let killed = bloodcraft.mobs.damage(mut mut_hm, 6i64)
+                s.mobs[j] = mut_hm
+                let _ = killed
+                break true
+            }
+            continue(j + 1u64, found)
+        }
+        let mut_hit = hit
+        if !hit {
+            let fds = Vec.with_capacity(s.clients.len())
+            for fd in s.clients.keys_view() { fds.push(fd) }
+            for j in 0..fds.len() {
+                let held = s.clients.get_view(fds[j])
+                if held is .Some(cl) {
+                    if cl.conn.state is .Play && !cl.conn.dead && bloodcraft.combat.hits(a, cl.conn.x, cl.conn.y, cl.conn.z) {
+                        damages.push((fds[j], 4i64))
+                        mut_hit = true
+                        break
+                    }
+                }
+            }
+        }
+        if mut_hit || bloodcraft.combat.expired(a) {
+            dead_ids.push(a.id)
+        } else {
+            let _ = a
+            alive.push(a)
+        }
+    }
+    s.arrows = alive
+    // Remove hit mobs that died and destroy the arrow entities.
+    let fds = Vec.with_capacity(s.clients.len())
+    for fd in s.clients.keys_view() { fds.push(fd) }
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        let held = s.clients.remove(fd)
+        let .Some(c) = held else { continue }
+        let mut_c = c
+        if mut_c.conn.state is .Play {
+            let v = mut_c.conn.version
+            for j in 0..dead_ids.len() {
+                mut_c.conn.send(bloodcraft.packets.play_entity_destroy(v, dead_ids[j]))
+            }
+            for j in 0..s.arrows.len() {
+                let a = s.arrows[j]
+                mut_c.conn.send(bloodcraft.packets.play_entity_teleport(v, a.id, a.x, a.y, a.z, 0.0f32, 0.0f32))
+            }
+            let _ = bloodcraft.net.flush(mut poll, fd, mut mut_c);
+        }
+        s.clients.insert(fd, move mut_c)
+    }
+    for i in 0..damages.len() {
+        let (fd, amount) = damages[i]
+        bloodcraft.net.hurt_player_by_fd(mut s, mut poll, fd, amount.to_f64(), "You were shot")
+    }
+}
+
+/// Detonates primed TNT after its fuse.
+pub fn tick_tnt(mut s: Server) {
+    if s.tnt.len() == 0u64 { return }
+    let keys = Vec.with_capacity(s.tnt.len())
+    for k in s.tnt.keys_view() { keys.push(k) }
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let due = s.tnt.get(k) ?? 0u64
+        if s.tick < due { continue }
+        s.tnt.remove(k)
+        let u = k.to_u64()
+        let x = ((u >> 38u64) & 0x3ffffffu64).to_i64()
+        let z = ((u >> 12u64) & 0x3ffffffu64).to_i64()
+        let y = (u & 0xfffu64).to_i64()
+        let v = bloodcraft.versions.newest()
+        let edits = Vec.with_capacity(125u64)
+        for dy in -2i64..=2i64 {
+            for dz in -2i64..=2i64 {
+                for dx in -2i64..=2i64 {
+                    let bx = x + dx
+                    let by = y + dy
+                    let bz = z + dz
+                    let key = bloodcraft.net.pack_pos(bx, by, bz)
+                    let old = s.world.overrides.lookup(key)
+                    if old is .Some(st) {
+                        if st != v.block_bedrock {
+                            s.world.overrides.insert(key, v.block_air)
+                            edits.push((bx, by, bz, v.block_air))
+                        }
+                    }
+                }
+            }
+        }
+        let fds = Vec.with_capacity(s.clients.len())
+        for fd in s.clients.keys_view() { fds.push(fd) }
+        for j in 0..fds.len() {
+            let fd = fds[j]
+            let held = s.clients.remove(fd)
+            let .Some(c) = held else { continue }
+            let mut_c = c
+            if mut_c.conn.state is .Play {
+                let cv = mut_c.conn.version
+                for e in 0..edits.len() {
+                    let (bx, by, bz, st) = edits[e]
+                    mut_c.conn.send(bloodcraft.packets.play_block_change(cv, bx, by, bz, st))
+                }
+                let dx = mut_c.conn.x - x.to_f64()
+                let dy = mut_c.conn.y - y.to_f64()
+                let dz = mut_c.conn.z - z.to_f64()
+                let d2 = dx * dx + dy * dy + dz * dz
+                if d2 < 36.0f64 && !mut_c.conn.dead {
+                    let dmg = (8.0f64 - d2.sqrt()).max(1.0f64)
+                    bloodcraft.conn.hurt(mut mut_c.conn, dmg, "You blew up")
+                }
+            }
+            s.clients.insert(fd, move mut_c)
+        }
+        for j in 0..s.mobs.len() {
+            let m = s.mobs[j]
+            let dx = m.x - x.to_f64()
+            let dy = m.y - y.to_f64()
+            let dz = m.z - z.to_f64()
+            if dx * dx + dy * dy + dz * dz < 36.0f64 && m.hp > 0i64 {
+                let mut_m = m
+                let killed = bloodcraft.mobs.damage(mut mut_m, 12i64)
+                s.mobs[j] = mut_m
+                if killed { bloodcraft.net.queue_destroy(mut s, m.entity_id) }
+            }
+        }
+        s.dirty = true
+    }
+}
 /// Hunger drain and natural regeneration, called once per second.
 pub fn tick_survival(mut s: Server) {
     s.survival_tick += 1u64
@@ -1279,6 +1476,130 @@ pub fn tick_survival(mut s: Server) {
             }
         }
         s.clients.insert(fd, move mut_c)
+    }
+}
+
+
+fn read_lines_set(dir: str, name: str) -> Set<str> needs { std.sys.Fs } {
+    let out = Set.new<str>()
+    let path = std.path.join(dir, name)
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => return out, std.Malformed { .. } => return out }
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if !line.is_empty() { out.insert(line.clone()) }
+    }
+    out
+}
+
+fn save_set(dir: str, name: str, items: Set<str>) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => () }
+    let text = ""
+    for item in items.items_view() {
+        text.push(item.clone())
+        text.push("\n")
+    }
+    let path = std.path.join(dir, name)
+    let _ = try { std.sys.write_text(path, text)? } catch { std.sys.IoError { .. } => () }
+}
+
+/// Loads ops.txt, whitelist.txt and banned.txt from the data directory.
+pub fn load_admin(mut s: Server) needs { std.sys.Fs } {
+    let dir = std.path.join(s.players_dir, "..")
+    s.ops = bloodcraft.net.read_lines_set(dir, "ops.txt")
+    s.whitelist = bloodcraft.net.read_lines_set(dir, "whitelist.txt")
+    s.banned = bloodcraft.net.read_lines_set(dir, "banned.txt")
+    s.whitelist_on = s.whitelist.len() > 0u64
+}
+
+/// Handles an ADMIN: line produced by a player command.
+pub fn handle_admin(mut s: Server, mut c: bloodcraft.conn.Conn, line: str) needs { std.sys.Fs } {
+    let body = line[6u64..line.len()].clone()
+    let parts = body.split("|")
+    if parts.len() == 0u64 { return }
+    let action = parts[0]
+    let arg = if parts.len() >= 2u64 { parts[1].trim() } else { "" }
+    if !c.is_op {
+        c.send(bloodcraft.packets.play_system_chat(c.version, "You must be an operator to do that"))
+        return
+    }
+    let dir = std.path.join(s.players_dir, "..")
+    if action == "OP" {
+        s.ops.insert(arg.clone())
+        bloodcraft.net.save_set(dir, "ops.txt", s.ops)
+        c.send(bloodcraft.packets.play_system_chat(c.version, "$arg is now an operator"))
+    } else if action == "DEOP" {
+        s.ops.remove(arg)
+        bloodcraft.net.save_set(dir, "ops.txt", s.ops)
+        c.send(bloodcraft.packets.play_system_chat(c.version, "$arg is no longer an operator"))
+    } else if action == "BAN" {
+        s.banned.insert(arg.clone())
+        bloodcraft.net.save_set(dir, "banned.txt", s.banned)
+        c.send(bloodcraft.packets.play_system_chat(c.version, "$arg was banned"))
+    } else if action == "UNBAN" {
+        s.banned.remove(arg)
+        bloodcraft.net.save_set(dir, "banned.txt", s.banned)
+        c.send(bloodcraft.packets.play_system_chat(c.version, "$arg was unbanned"))
+    } else if action == "WLON" {
+        s.whitelist_on = true
+        c.send(bloodcraft.packets.play_system_chat(c.version, "Whitelist enabled"))
+    } else if action == "WLOFF" {
+        s.whitelist_on = false
+        c.send(bloodcraft.packets.play_system_chat(c.version, "Whitelist disabled"))
+    } else if action == "WLADD" {
+        s.whitelist.insert(arg.clone())
+        bloodcraft.net.save_set(dir, "whitelist.txt", s.whitelist)
+        c.send(bloodcraft.packets.play_system_chat(c.version, "$arg added to the whitelist"))
+    } else if action == "WLREMOVE" {
+        s.whitelist.remove(arg)
+        bloodcraft.net.save_set(dir, "whitelist.txt", s.whitelist)
+        c.send(bloodcraft.packets.play_system_chat(c.version, "$arg removed from the whitelist"))
+    } else if action == "KICK" {
+        let fds = Vec.with_capacity(s.clients.len())
+        for fd in s.clients.keys_view() { fds.push(fd) }
+        for i in 0..fds.len() {
+            let held = s.clients.remove(fds[i])
+            let .Some(other) = held else { continue }
+            let mut_o = other
+            if mut_o.conn.username == arg {
+                mut_o.conn.send(bloodcraft.packets.play_kick(mut_o.conn.version, "Kicked by an operator"))
+            }
+            s.clients.insert(fds[i], move mut_o)
+        }
+        c.send(bloodcraft.packets.play_system_chat(c.version, "Kicked $arg"))
+    } else if action == "MSG" {
+        let rest = if parts.len() >= 2u64 { parts[1].trim() } else { "" }
+        let at = try { rest.find(" ")? } catch { std.NotFound { .. } => return }
+        let target = rest[0u64..at]
+        let text = rest[at + 1u64..rest.len()]
+        let fds = Vec.with_capacity(s.clients.len())
+        for fd in s.clients.keys_view() { fds.push(fd) }
+        for i in 0..fds.len() {
+            let held = s.clients.remove(fds[i])
+            let .Some(other) = held else { continue }
+            let mut_o = other
+            if mut_o.conn.username == target {
+                mut_o.conn.send(bloodcraft.packets.play_system_chat(mut_o.conn.version, "[${c.username} -> you] $text"))
+            }
+            s.clients.insert(fds[i], move mut_o)
+        }
+        c.send(bloodcraft.packets.play_system_chat(c.version, "[you -> $target] $text"))
+    } else if action == "TP" {
+        let fds = Vec.with_capacity(s.clients.len())
+        for fd in s.clients.keys_view() { fds.push(fd) }
+        for i in 0..fds.len() {
+            let held = s.clients.get_view(fds[i])
+            if held is .Some(other) {
+                if other.conn.username == arg {
+                    let tx = other.conn.x
+                    let ty = other.conn.y
+                    let tz = other.conn.z
+                    bloodcraft.conn.teleport(mut c, tx, ty, tz)
+                    c.send(bloodcraft.packets.play_system_chat(c.version, "Teleported to $arg"))
+                    break
+                }
+            }
+        }
     }
 }
 
@@ -1356,19 +1677,31 @@ pub fn tick_spawning(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Po
     let .Some(c) = held else { return }
     let px = c.conn.x
     let pz = c.conn.z
+    let dim = c.conn.dimension
     let night = s.world_time >= 13000i64 && s.world_time <= 23000i64
-    let kind = if night {
-        let r = s.tick % 4u64
-        if r == 0u64 { bloodcraft.mobs.KIND_ZOMBIE }
-        else if r == 1u64 { bloodcraft.mobs.KIND_SKELETON }
-        else if r == 2u64 { bloodcraft.mobs.KIND_SPIDER }
-        else { bloodcraft.mobs.KIND_CREEPER }
+    let kind = if dim == 3u64 {
+        let r = s.tick % 3u64
+        if r == 0u64 { bloodcraft.mobs.KIND_BLAZE }
+        else if r == 1u64 { bloodcraft.mobs.KIND_GHAST }
+        else { bloodcraft.mobs.KIND_ZOMBIE }
+    } else if dim == 2u64 {
+        let r = s.tick % 2u64
+        if r == 0u64 { bloodcraft.mobs.KIND_ENDERMAN } else { bloodcraft.mobs.KIND_SLIME }
+    } else if night {
+        let r = s.tick % 6u64
+        if r == 0u64 || r == 1u64 { bloodcraft.mobs.KIND_ZOMBIE }
+        else if r == 2u64 { bloodcraft.mobs.KIND_SKELETON }
+        else if r == 3u64 { bloodcraft.mobs.KIND_SPIDER }
+        else if r == 4u64 { bloodcraft.mobs.KIND_CREEPER }
+        else { bloodcraft.mobs.KIND_WOLF }
     } else {
-        let r = s.tick % 4u64
+        let r = s.tick % 6u64
         if r == 0u64 { bloodcraft.mobs.KIND_COW }
         else if r == 1u64 { bloodcraft.mobs.KIND_PIG }
         else if r == 2u64 { bloodcraft.mobs.KIND_SHEEP }
-        else { bloodcraft.mobs.KIND_CHICKEN }
+        else if r == 3u64 { bloodcraft.mobs.KIND_CHICKEN }
+        else if r == 4u64 { bloodcraft.mobs.KIND_WOLF }
+        else { bloodcraft.mobs.KIND_VILLAGER }
     }
     let ang = (s.tick % 360u64).to_f64() * 0.0174533f64
     let dist = 16.0f64 + (s.tick % 12u64).to_f64()

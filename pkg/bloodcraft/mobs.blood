@@ -11,6 +11,12 @@ pub const KIND_SHEEP: u64 = 4u64
 pub const KIND_CHICKEN: u64 = 5u64
 pub const KIND_CREEPER: u64 = 6u64
 pub const KIND_SPIDER: u64 = 7u64
+pub const KIND_VILLAGER: u64 = 8u64
+pub const KIND_WOLF: u64 = 9u64
+pub const KIND_SLIME: u64 = 10u64
+pub const KIND_ENDERMAN: u64 = 11u64
+pub const KIND_BLAZE: u64 = 12u64
+pub const KIND_GHAST: u64 = 13u64
 
 pub const AI_WANDER: u8 = 0u8
 pub const AI_CHASE: u8 = 1u8
@@ -49,15 +55,21 @@ fn hash(x: i64, z: i64) -> u64 {
 
 pub fn max_hp_for(kind: u64) -> i64 {
     if kind == bloodcraft.mobs.KIND_CHICKEN { 4i64 }
-    else if kind == bloodcraft.mobs.KIND_SHEEP { 8i64 }
+    else if kind == bloodcraft.mobs.KIND_SLIME { 8i64 }
+    else if kind == bloodcraft.mobs.KIND_SHEEP || kind == bloodcraft.mobs.KIND_WOLF { 8i64 }
     else if kind == bloodcraft.mobs.KIND_COW || kind == bloodcraft.mobs.KIND_PIG { 10i64 }
-    else if kind == bloodcraft.mobs.KIND_SPIDER { 16i64 }
+    else if kind == bloodcraft.mobs.KIND_VILLAGER || kind == bloodcraft.mobs.KIND_SPIDER { 16i64 }
+    else if kind == bloodcraft.mobs.KIND_ENDERMAN { 40i64 }
+    else if kind == bloodcraft.mobs.KIND_BLAZE || kind == bloodcraft.mobs.KIND_GHAST { 20i64 }
     else { 20i64 }
 }
 
 pub fn is_hostile(kind: u64) -> bool {
     kind == bloodcraft.mobs.KIND_ZOMBIE || kind == bloodcraft.mobs.KIND_SKELETON ||
-    kind == bloodcraft.mobs.KIND_CREEPER || kind == bloodcraft.mobs.KIND_SPIDER
+    kind == bloodcraft.mobs.KIND_CREEPER || kind == bloodcraft.mobs.KIND_SPIDER ||
+    kind == bloodcraft.mobs.KIND_WOLF || kind == bloodcraft.mobs.KIND_SLIME ||
+    kind == bloodcraft.mobs.KIND_ENDERMAN || kind == bloodcraft.mobs.KIND_BLAZE ||
+    kind == bloodcraft.mobs.KIND_GHAST
 }
 
 pub fn is_animal(kind: u64) -> bool {
@@ -67,6 +79,12 @@ pub fn is_animal(kind: u64) -> bool {
 
 /// The version's entity type id for a mob kind.
 pub fn entity_type(v: bloodcraft.versions.Version, kind: u64) -> u64 {
+    if kind == bloodcraft.mobs.KIND_VILLAGER { return v.entity_villager }
+    if kind == bloodcraft.mobs.KIND_WOLF { return v.entity_wolf }
+    if kind == bloodcraft.mobs.KIND_SLIME { return v.entity_slime }
+    if kind == bloodcraft.mobs.KIND_ENDERMAN { return v.entity_enderman }
+    if kind == bloodcraft.mobs.KIND_BLAZE { return v.entity_blaze }
+    if kind == bloodcraft.mobs.KIND_GHAST { return v.entity_ghast }
     if kind == bloodcraft.mobs.KIND_SKELETON { return v.entity_skeleton }
     if kind == bloodcraft.mobs.KIND_COW { return v.entity_cow }
     if kind == bloodcraft.mobs.KIND_PIG { return v.entity_pig }
@@ -79,6 +97,12 @@ pub fn entity_type(v: bloodcraft.versions.Version, kind: u64) -> u64 {
 
 /// A readable name for chat messages.
 pub fn kind_name(kind: u64) -> str {
+    if kind == bloodcraft.mobs.KIND_VILLAGER { return "villager" }
+    if kind == bloodcraft.mobs.KIND_WOLF { return "wolf" }
+    if kind == bloodcraft.mobs.KIND_SLIME { return "slime" }
+    if kind == bloodcraft.mobs.KIND_ENDERMAN { return "enderman" }
+    if kind == bloodcraft.mobs.KIND_BLAZE { return "blaze" }
+    if kind == bloodcraft.mobs.KIND_GHAST { return "ghast" }
     if kind == bloodcraft.mobs.KIND_SKELETON { return "skeleton" }
     if kind == bloodcraft.mobs.KIND_COW { return "cow" }
     if kind == bloodcraft.mobs.KIND_PIG { return "pig" }
@@ -160,7 +184,7 @@ pub fn damage(mut m: Mob, amount: i64) -> bool {
         m.respawn_in = 100u64
         return true
     }
-    if bloodcraft.mobs.is_animal(m.kind) {
+    if bloodcraft.mobs.is_animal(m.kind) || m.kind == bloodcraft.mobs.KIND_VILLAGER {
         m.ai_mode = bloodcraft.mobs.AI_FLEE
         m.ticks_left = 80u64
         m.dir_x = -m.dir_x
@@ -241,7 +265,10 @@ pub fn step_with_target(mut m: Mob, tick: u64, has_target: bool, tx: f64, tz: f6
             if d2 < 4.0f64 {
                 if m.attack_cd == 0u64 {
                     m.attack_cd = 20u64
-                    let dmg: i64 = if m.kind == bloodcraft.mobs.KIND_SPIDER { 2i64 } else if m.kind == bloodcraft.mobs.KIND_SKELETON { 3i64 } else { 3i64 }
+                    let dmg: i64 = if m.kind == bloodcraft.mobs.KIND_SPIDER || m.kind == bloodcraft.mobs.KIND_SLIME { 2i64 }
+                        else if m.kind == bloodcraft.mobs.KIND_BLAZE || m.kind == bloodcraft.mobs.KIND_GHAST { 4i64 }
+                        else if m.kind == bloodcraft.mobs.KIND_ENDERMAN { 5i64 }
+                        else { 3i64 }
                     if m.kind == bloodcraft.mobs.KIND_CREEPER {
                         // Creepers explode on top of the player and die.
                         m.hp = 0i64

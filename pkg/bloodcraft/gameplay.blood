@@ -197,6 +197,16 @@ pub fn craft(mut inv: Vec<Stack>, v: bloodcraft.versions.Version, recipe: str) -
         if !bloodcraft.gameplay.remove_item(mut inv, v.item_sugar_cane, 3u64) { return Stack { item: 0u64, count: 0u64 } }
         return Stack { item: v.item_paper, count: 3u64 }
     }
+    if recipe == "tnt" {
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_gunpowder, 5u64) { return Stack { item: 0u64, count: 0u64 } }
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_sand, 4u64) { return Stack { item: 0u64, count: 0u64 } }
+        return Stack { item: v.item_tnt, count: 1u64 }
+    }
+    if recipe == "bow" {
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_string, 3u64) { return Stack { item: 0u64, count: 0u64 } }
+        if !bloodcraft.gameplay.remove_item(mut inv, v.item_stick, 3u64) { return Stack { item: 0u64, count: 0u64 } }
+        return Stack { item: v.item_bow, count: 1u64 }
+    }
     if recipe == "book" {
         if !bloodcraft.gameplay.remove_item(mut inv, v.item_paper, 3u64) { return Stack { item: 0u64, count: 0u64 } }
         if !bloodcraft.gameplay.remove_item(mut inv, v.item_leather, 1u64) { return Stack { item: 0u64, count: 0u64 } }
@@ -234,6 +244,14 @@ pub fn block_drop(state: u64, v: bloodcraft.versions.Version) -> u64 {
     if state == v.block_lever { return v.item_lever }
     if state == v.block_glass { return v.item_glass }
     if state == v.block_wheat || state == v.block_wheat_ripe { return v.item_wheat_seeds }
+    if state == v.block_tnt { return v.item_tnt }
+    if state == v.block_birch_log { return v.item_oak_log }
+    if state == v.block_spruce_log { return v.item_oak_log }
+    if state == v.block_diamond_ore { return v.item_diamond }
+    if state == v.block_gold_ore { return v.item_gold_ingot }
+    if state == v.block_redstone_ore { return v.item_redstone }
+    if state == v.block_bookshelf { return v.item_bookshelf }
+
     0u64
 }
 

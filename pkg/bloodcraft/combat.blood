@@ -1,0 +1,60 @@
+namespace bloodcraft.combat
+
+// Arrow projectiles: a server-side ballistic step with simple point hits.
+
+@derive(Copy)
+pub struct Arrow {
+    pub id: i32,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+    pub owner: i32,
+    pub ticks: u64 = 0u64,
+}
+
+pub fn spawn(id: i32, owner: i32, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) -> Arrow {
+    let yaw_rad = yaw.to_f64() * 0.017453292f64
+    let pitch_rad = pitch.to_f64() * 0.017453292f64
+    let cp = pitch_rad.cos()
+    let vx = -yaw_rad.sin() * cp * 1.5f64
+    let vy = -pitch_rad.sin() * 1.5f64
+    let vz = yaw_rad.cos() * cp * 1.5f64
+    Arrow { id, x, y: y + 1.5f64, z, vx, vy, vz, owner }
+}
+
+pub fn step(mut a: Arrow) {
+    a.x += a.vx
+    a.y += a.vy
+    a.z += a.vz
+    a.vy -= 0.05f64
+    a.ticks += 1u64
+}
+
+pub fn expired(a: Arrow) -> bool {
+    a.ticks > 120u64 || a.y < -64.0f64
+}
+
+pub fn hits(a: Arrow, x: f64, y: f64, z: f64) -> bool {
+    let dx = x - a.x
+    let dy = y + 1.0f64 - a.y
+    let dz = z - a.z
+    dx * dx + dy * dy + dz * dz < 1.8f64
+}
+
+test "an arrow moves and falls" {
+    let a = bloodcraft.combat.spawn(1i32, 2i32, 0.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32)
+    let x0 = a.x
+    bloodcraft.combat.step(mut a)
+    assert a.x != x0 || a.z != 0.0f64
+    assert a.y <= 65.5f64
+    assert a.ticks == 1u64
+}
+
+test "an arrow hits a nearby target" {
+    let a = bloodcraft.combat.spawn(1i32, 2i32, 0.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32)
+    assert bloodcraft.combat.hits(a, 0.0f64, 64.5f64, 0.0f64)
+    assert !bloodcraft.combat.hits(a, 10.0f64, 64.5f64, 0.0f64)
+}

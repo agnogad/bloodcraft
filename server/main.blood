@@ -60,6 +60,7 @@ pub fn serve(p: u16, registry_dir: str) -> std.sys.IoError needs { std.sys.Poll,
     s.config = bloodcraft.config.load(cfg_path)
     s.players_dir = std.path.join(registry_dir, "../players")
     bloodcraft.net.load_world(mut s)
+    bloodcraft.net.load_admin(mut s)
     std.sys.Stdio.eprintln("Bloodcraft 0.2.0 — protocols ${bloodcraft.versions.OLDEST}..${bloodcraft.versions.NEWEST} (1.20.4 - 26.1)")
     std.sys.Stdio.eprintln("Listening on 0.0.0.0:$p")
 
@@ -84,6 +85,8 @@ pub fn serve(p: u16, registry_dir: str) -> std.sys.IoError needs { std.sys.Poll,
                 }
             }
             bloodcraft.net.apply_edits(mut s, mut mut_q)
+            bloodcraft.net.tick_projectiles(mut s, mut mut_q)
+            bloodcraft.net.tick_tnt(mut s)
             bloodcraft.net.broadcast_chat(mut s, mut mut_q)
             bloodcraft.net.tick_clock(mut s, mut mut_q)
             if ticks % 20u64 == 0u64 {
