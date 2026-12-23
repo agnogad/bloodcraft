@@ -14,6 +14,9 @@ pub struct Config {
     pub max_mobs: u64 = 24u64,
     pub day_cycle: bool = true,
     pub spawn_protection: u64 = 16u64,
+    pub proxy_forwarding: str = "off",
+    pub bedrock_port: u64 = 19132u64,
+    pub bedrock_enabled: bool = true,
 }
 
 pub fn default() -> Config {
@@ -44,6 +47,9 @@ pub fn parse(text: str) -> Config {
         else if key == "max-mobs" { out.max_mobs = bloodcraft.config.parse_u64(value, out.max_mobs) }
         else if key == "day-cycle" { out.day_cycle = bloodcraft.config.parse_bool(value) }
         else if key == "spawn-protection" { out.spawn_protection = bloodcraft.config.parse_u64(value, out.spawn_protection) }
+        else if key == "proxy-forwarding" { out.proxy_forwarding = value.clone() }
+        else if key == "bedrock-port" { out.bedrock_port = bloodcraft.config.parse_u64(value, out.bedrock_port) }
+        else if key == "bedrock-enabled" { out.bedrock_enabled = bloodcraft.config.parse_bool(value) }
     }
     out
 }
@@ -62,7 +68,7 @@ pub fn load(path: str) -> Config needs { std.sys.Fs } {
 pub fn write_default(path: str) needs { std.sys.Fs } {
     let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => true }
     if exists { return }
-    let text = "# Bloodcraft server configuration\nmotd=Bloodcraft\nmax-players=20\nview-distance=8\ndifficulty=1\nonline-mode=false\npvp=true\nhardcore=false\nmax-mobs=24\nday-cycle=true\nspawn-protection=16\n"
+    let text = "# Bloodcraft server configuration\nmotd=Bloodcraft\nmax-players=20\nview-distance=8\ndifficulty=1\nonline-mode=false\npvp=true\nhardcore=false\nmax-mobs=24\nday-cycle=true\nspawn-protection=16\nproxy-forwarding=off\nbedrock-port=19132\nbedrock-enabled=true\n"
     let _ = try { std.sys.write_text(path, text.clone())? } catch { std.sys.IoError { .. } => () }
 }
 

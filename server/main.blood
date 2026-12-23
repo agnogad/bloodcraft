@@ -61,8 +61,32 @@ pub fn serve(p: u16, registry_dir: str) -> std.sys.IoError needs { std.sys.Poll,
     s.players_dir = std.path.join(registry_dir, "../players")
     bloodcraft.net.load_world(mut s)
     bloodcraft.net.load_admin(mut s)
+    let plugins_dir = std.sys.Env.var("BLOODCRAFT_PLUGINS") ?? "plugins"
+    s.plugins = bloodcraft.plugins.load_dir(plugins_dir)
     std.sys.Stdio.eprintln("Bloodcraft 0.2.0 — protocols ${bloodcraft.versions.OLDEST}..${bloodcraft.versions.NEWEST} (1.20.4 - 26.1)")
+    // Optional Bedrock RakNet ping socket (UDP).
+    let bedrock_port_text = std.sys.Env.var("BLOODCRAFT_BEDROCK_PORT") ?? ""
+    let bedrock_port = try { std.num.parse_u64(bedrock_port_text)? } catch { std.Malformed { .. } => s.config.bedrock_port, std.Overflow { .. } => s.config.bedrock_port }
+    let bedrock_fd: i32 = if s.config.bedrock_enabled && bedrock_port > 0u64 && bedrock_port < 65536u64 {
+        let bound: Option<std.os.Fd> = try {
+            .Some(std.sys.bind_udp(std.sys.SocketAddr.unspecified(bedrock_port.to_u16()))?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match bound {
+            .Some(ufd) => {
+                let nb = try { std.sys.Net.set_nonblocking(ufd, true)?; true } catch { std.sys.IoError { .. } => false }
+                let raw = std.os.into_raw(move ufd)
+                if nb && bloodcraft.net.watch_token(mut mut_q, raw, bloodcraft.net.BEDROCK_TOKEN, std.sys.Interest.of(.Readable)) { raw }
+                else { bloodcraft.net.close_fd(raw); -1i32 }
+            },
+            .None => -1i32,
+        }
+    } else { -1i32 }
     std.sys.Stdio.eprintln("Listening on 0.0.0.0:$p")
+    if bedrock_fd >= 0i32 {
+        std.sys.Stdio.eprintln("Bedrock ping listener on UDP $bedrock_port")
+    }
 
     let watched = bloodcraft.net.watch_token(mut mut_q, raw, bloodcraft.net.LISTENER_TOKEN, std.sys.Interest.of(.Readable))
     if !watched {
@@ -80,6 +104,10 @@ pub fn serve(p: u16, registry_dir: str) -> std.sys.IoError needs { std.sys.Poll,
                 let ev = ready[i]
                 if ev.token.raw == bloodcraft.net.LISTENER_TOKEN {
                     bloodcraft.net.accept_all(mut s, mut mut_q, raw)
+                } else if ev.token.raw == bloodcraft.net.BEDROCK_TOKEN {
+                    if bedrock_fd >= 0i32 {
+                        bloodcraft.net.poll_bedrock(bedrock_fd, s.config, bloodcraft.net.player_count(s))
+                    }
                 } else {
                     bloodcraft.net.on_client(mut s, mut mut_q, (ev.token.raw - 1u64).to_i32(), ev.writable, ev.hangup || ev.error)
                 }
@@ -116,6 +144,8 @@ pub fn serve(p: u16, registry_dir: str) -> std.sys.IoError needs { std.sys.Poll,
     }
     std.sys.Poll.close(mut mut_q) ?? ()
     bloodcraft.net.save_world(mut s)
+    bloodcraft.net.save_all_players(mut s)
+    if bedrock_fd >= 0i32 { bloodcraft.net.close_fd(bedrock_fd) }
     bloodcraft.net.close_fd(raw)
     stopped
 }

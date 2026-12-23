@@ -1,0 +1,72 @@
+namespace bloodcraft.plugins
+
+// Data-driven server plugins: each `*.plug` file in the plugins directory
+// declares a name, an optional join message, and custom chat commands.
+//
+//   name=Welcome
+//   join=Welcome to my server!
+//   command=hello=Hello from the Welcome plugin!
+//   command=rules=Be nice and have fun.
+
+pub struct PluginCommand {
+    pub trigger: str,
+    pub response: str,
+}
+
+pub struct Plugin {
+    pub name: str = "plugin",
+    pub join_message: str = "",
+    pub commands: Vec<PluginCommand> = Vec.new(),
+}
+
+pub fn parse(text: str) -> Plugin {
+    let out = Plugin { commands: Vec.new() }
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let at = try { line.find("=")? } catch { std.NotFound { .. } => continue }
+        let key = line[0u64..at].trim()
+        let value = line[at + 1u64..line.len()].trim()
+        if key == "name" { out.name = value.clone() }
+        else if key == "join" { out.join_message = value.clone() }
+        else if key == "command" {
+            let eq = try { value.find("=")? } catch { std.NotFound { .. } => continue }
+            let trigger = value[0u64..eq].trim()
+            let response = value[eq + 1u64..value.len()].trim()
+            if !trigger.is_empty() && !response.is_empty() {
+                out.commands.push(PluginCommand { trigger: trigger.clone(), response: response.clone() })
+            }
+        }
+    }
+    out
+}
+
+/// Loads every `*.plug` file under `dir`; a missing directory yields none.
+pub fn load_dir(dir: str) -> Vec<Plugin> needs { std.sys.Fs } {
+    let out = Vec.with_capacity(4u64)
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return out }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if !e.name.ends_with(".plug") { continue }
+        let path = std.path.join(dir, e.name.clone())
+        let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => continue }
+        out.push(bloodcraft.plugins.parse(text))
+    }
+    out
+}
+
+test "a plugin file parses name, join message and commands" {
+    let p = bloodcraft.plugins.parse("name=Welcome\njoin=Hello there\ncommand=hello=Hi from plugin\n")
+    assert p.name == "Welcome"
+    assert p.join_message == "Hello there"
+    assert p.commands.len() == 1u64
+    assert p.commands[0].trigger == "hello"
+    assert p.commands[0].response == "Hi from plugin"
+}
+
+test "comments and blank lines are ignored" {
+    let p = bloodcraft.plugins.parse("# comment\n\nname=Empty\n")
+    assert p.name == "Empty"
+    assert p.commands.len() == 0u64
+}

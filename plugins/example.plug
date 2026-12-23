@@ -1,0 +1,5 @@
+# Bloodcraft plugin example. Drop more *.plug files in this directory.
+name=Welcome
+join=Loaded plugin: Welcome — try /hello or /rules!
+command=hello=Hello from the Welcome plugin!
+command=rules=Be nice, build cool things, and have fun.

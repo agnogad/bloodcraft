@@ -1,0 +1,71 @@
+namespace bloodcraft.bedrock
+
+// Minimal Bedrock (RakNet) unconnected ping/pong responder, so Bedrock
+// clients see Bloodcraft in their server list. Full Bedrock gameplay
+// sessions use a different protocol and are not translated here.
+
+pub const MAGIC: [u8; 16] = [
+    0x00u8, 0xffu8, 0xffu8, 0x00u8, 0xfeu8, 0xfeu8, 0xfeu8, 0xfeu8,
+    0xfdu8, 0xfdu8, 0xfdu8, 0xfdu8, 0x12u8, 0x34u8, 0x56u8, 0x78u8,
+]
+
+fn read_u64_be(b: [u8], at: u64) -> u64 {
+    let acc = 0u64
+    for i in 0..8u64 {
+        acc = (acc << 8u64) | b[at + i].to_u64()
+    }
+    acc
+}
+
+/// Builds the MOTD string RakNet carries inside an Unconnected Pong.
+pub fn motd_text(name: str, bedrock_port: u64, players: u64, max: u64) -> str {
+    "MCPE;$name;800;1.21.120;$players;$max;1;Bloodcraft;Survival;1;$bedrock_port;$bedrock_port;"
+}
+
+/// Answers an Unconnected Ping (0x01/0x02) with an Unconnected Pong (0x1c).
+pub fn pong(ping: [u8], motd: str, guid: u64, bedrock_port: u64, players: u64, max: u64) -> Option<Vec<u8>> {
+    if ping.len() < 33u64 { return .None }
+    let id = ping[0]
+    if id != 0x01u8 && id != 0x02u8 { return .None }
+    for i in 0..16u64 {
+        if ping[9u64 + i] != bloodcraft.bedrock.MAGIC[i] { return .None }
+    }
+    let time = bloodcraft.bedrock.read_u64_be(ping, 1u64)
+    let text = bloodcraft.bedrock.motd_text(motd, bedrock_port, players, max)
+    let out = std.bytes.Bytes.with_capacity(64u64 + text.len())
+    out.push_byte(0x1cu8)
+    out.push_u64_be(time)
+    out.push_u64_be(guid)
+    out.push_bytes(bloodcraft.bedrock.MAGIC)
+    out.push_u16_be(text.len().to_u16())
+    out.push_str(text)
+    .Some(out.view_of().to_vec())
+}
+
+/// Builds a valid client ping, handy for tests and health checks.
+pub fn make_ping(time: u64, client_guid: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(33u64)
+    out.push_byte(0x01u8)
+    out.push_u64_be(time)
+    out.push_bytes(bloodcraft.bedrock.MAGIC)
+    out.push_u64_be(client_guid)
+    out.view_of().to_vec()
+}
+
+test "a bedrock ping gets a pong with the MOTD" {
+    let ping = bloodcraft.bedrock.make_ping(1234u64, 99u64)
+    let answer = bloodcraft.bedrock.pong(ping.view_of(), "Bloodcraft", 7u64, 19132u64, 1u64, 20u64)
+    assert answer is .Some(_)
+    let bytes = answer ?? Vec.new()
+    assert bytes.len() > 40u64
+    assert bytes[0] == 0x1cu8
+    let server_guid = bloodcraft.bedrock.read_u64_be(bytes.view_of(), 9u64)
+    assert server_guid == 7u64
+    let text_len = (bytes[25u64].to_u64() << 8u64) | bytes[26u64].to_u64()
+    assert text_len > 0u64
+}
+
+test "garbage datagrams are ignored" {
+    let bad = std.bytes.of_str("not a ping")
+    assert bloodcraft.bedrock.pong(bad.view_of(), "x", 1u64, 19132u64, 0u64, 20u64) is .None
+}

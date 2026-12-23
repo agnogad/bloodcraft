@@ -4,6 +4,8 @@ namespace bloodcraft.net
 // table keyed by raw descriptor. All protocol logic lives in bloodcraft.conn.
 
 pub const LISTENER_TOKEN: u64 = 9223372036854775808u64
+/// Poll token for the Bedrock UDP socket.
+pub const BEDROCK_TOKEN: u64 = 9223372036854775807u64
 
 /// What one socket call did.
 @derive(Copy)
@@ -68,6 +70,35 @@ pub fn watch_token(mut poll: std.sys.Poller, fd: i32, raw: u64, interest: std.sy
 
 pub fn watch(mut poll: std.sys.Poller, fd: i32, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
     bloodcraft.net.watch_token(mut poll, fd, fd.to_u64() + 1u64, interest)
+}
+
+
+/// Drains pending Bedrock UDP pings and answers each with a RakNet pong.
+pub fn poll_bedrock(fd: i32, cfg: bloodcraft.config.Config, players: u64) needs { std.sys.Net } {
+    loop {
+        let f = std.os.from_raw(fd)
+        let buf = std.bytes.Bytes.with_capacity(1500u64)
+        let got: Option<std.sys.DatagramInfo> = try {
+            Option.Some(std.sys.Net.recv_from(f, mut buf, 1500u64)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let _ = std.os.into_raw(move f)
+        let .Some(info) = got else { break }
+        let ping = buf.view_of()
+        match bloodcraft.bedrock.pong(ping, cfg.motd.clone(), 0x424C4F4F44435241u64, cfg.bedrock_port, players, cfg.max_players) {
+            .Some(reply) => {
+                let sf = std.os.from_raw(fd)
+                let _ = try {
+                    std.sys.Net.send_to(sf, info.addr, reply.view_of())?
+                } catch {
+                    std.sys.IoError { .. } => 0u64,
+                }
+                let _ = std.os.into_raw(move sf)
+            },
+            .None => {},
+        }
+    }
 }
 
 /// One connected client: its protocol state plus the bytes still to write.
@@ -184,6 +215,7 @@ pub struct Server {
     whitelist: Set<str>,
     banned: Set<str>,
     whitelist_on: bool = false,
+    plugins: Vec<bloodcraft.plugins.Plugin>,
 }
 
 pub fn Server.new() -> Server {
@@ -202,6 +234,7 @@ pub fn Server.new() -> Server {
         ops: Set.new(),
         whitelist: Set.new(),
         banned: Set.new(),
+        plugins: Vec.new(),
     }
 }
 
@@ -259,7 +292,8 @@ pub fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: i32) needs 
                     let entity = s.next_entity
                     s.next_entity += 1i32
                     let new_conn = bloodcraft.conn.Conn.new(entity)
-                    new_conn.online_mode = s.config.online_mode || bloodcraft.online.enabled()
+                    new_conn.proxy_legacy = s.config.proxy_forwarding == "legacy" || s.config.proxy_forwarding == "bungee"
+                    new_conn.online_mode = (s.config.online_mode || bloodcraft.online.enabled()) && !new_conn.proxy_legacy
                     new_conn.motd = s.config.motd.clone()
                     new_conn.max_players = s.config.max_players
                     new_conn.difficulty = s.config.difficulty
@@ -478,12 +512,20 @@ pub fn drive(mut s: Server, fd: i32, mut c: Client) needs { std.sys.Fs, std.sys.
             bloodcraft.net.send_mobs(mut s, mut c.conn)
             bloodcraft.net.broadcast_spawn(mut s, fd, c.conn.entity_id, c.conn.uuid_hi, c.conn.uuid_lo, c.conn.x, c.conn.y, c.conn.z, c.conn.yaw, c.conn.pitch)
             c.conn.send(bloodcraft.packets.play_system_chat(c.conn.version, "Welcome to Bloodcraft."))
+            for pi in 0..s.plugins.len() {
+                let msg = s.plugins[pi].join_message
+                if !msg.is_empty() {
+                    c.conn.send(bloodcraft.packets.play_system_chat(c.conn.version, msg.clone()))
+                }
+            }
         }
         let lines = c.conn.take_chat()
         for i in 0..lines.len() {
             let line = lines[i]
             if line.starts_with("ADMIN:") {
                 bloodcraft.net.handle_admin(mut s, mut c.conn, line)
+            } else if line.starts_with("PLUGINCMD:") {
+                bloodcraft.net.handle_plugin(mut s, mut c.conn, line)
             } else {
                 s.pending_chat.push(line.clone())
             }
@@ -1601,6 +1643,36 @@ pub fn handle_admin(mut s: Server, mut c: bloodcraft.conn.Conn, line: str) needs
             }
         }
     }
+}
+
+
+/// Executes a plugin command (or lists loaded plugins).
+pub fn handle_plugin(mut s: Server, mut c: bloodcraft.conn.Conn, line: str) {
+    let cmd = line[10u64..line.len()].trim()
+    if cmd == "plugins" {
+        let names = ""
+        for i in 0..s.plugins.len() {
+            if i > 0u64 { names.push(", ") }
+            names.push(s.plugins[i].name.clone())
+        }
+        let msg = if names.is_empty() { "No plugins loaded" } else { "Plugins: $names" }
+        c.send(bloodcraft.packets.play_system_chat(c.version, msg))
+        return
+    }
+    let first = {
+        let parts = cmd.split(" ")
+        if parts.len() > 0u64 { parts[0].clone() } else { "".clone() }
+    }
+    for i in 0..s.plugins.len() {
+        let p = s.plugins[i]
+        for j in 0..p.commands.len() {
+            if p.commands[j].trigger == first {
+                c.send(bloodcraft.packets.play_system_chat(c.version, p.commands[j].response.clone()))
+                return
+            }
+        }
+    }
+    c.send(bloodcraft.packets.play_system_chat(c.version, "Unknown command: /$cmd"))
 }
 
 /// Saves one player's state to data/players/<name>.bcp.
