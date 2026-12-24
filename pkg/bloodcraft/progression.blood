@@ -1,0 +1,196 @@
+namespace bloodcraft.progression
+
+// Survival progression rules: the vanilla experience curve, block hardness,
+// preferred tools, mining speed and harvest levels. Pure data and formulas.
+
+pub const TOOL_NONE: u8 = 0u8
+pub const TOOL_PICKAXE: u8 = 1u8
+pub const TOOL_AXE: u8 = 2u8
+pub const TOOL_SHOVEL: u8 = 3u8
+pub const TOOL_SWORD: u8 = 4u8
+pub const TOOL_SHEARS: u8 = 5u8
+pub const TOOL_HOE: u8 = 6u8
+
+/// Total experience needed to reach `level` from zero (vanilla formula).
+pub fn xp_for_level(level: u64) -> u64 {
+    let l = level.to_f64()
+    if level <= 16u64 {
+        (l * l).floor().to_u64()
+    } else if level <= 31u64 {
+        (2.5f64 * l * l - 40.5f64 * l + 360.0f64).floor().to_u64()
+    } else {
+        (4.5f64 * l * l - 162.5f64 * l + 2220.0f64).floor().to_u64()
+    }
+}
+
+/// The highest level whose threshold is at or below `total` experience.
+pub fn level_for_xp(total: u64) -> u64 {
+    let level = 0u64
+    loop {
+        if bloodcraft.progression.xp_for_level(level + 1u64) > total { break level }
+        level += 1u64
+        if level >= 10000u64 { break level }
+    }
+    level
+}
+
+/// Progress (0..1) from `level` towards the next level.
+pub fn xp_progress(total: u64) -> f32 {
+    let level = bloodcraft.progression.level_for_xp(total)
+    let base_xp = bloodcraft.progression.xp_for_level(level)
+    let next_xp = bloodcraft.progression.xp_for_level(level + 1u64)
+    let span = next_xp - base_xp
+    if span == 0u64 { return 0.0f32 }
+    ((total - base_xp).to_f64() / span.to_f64()).to_f32()
+}
+
+/// Base block hardness in seconds (stone-like values are vanilla-accurate).
+pub fn hardness(state: u64, v: bloodcraft.versions.Version) -> f64 {
+    if state == v.block_air || state == v.block_water || state == v.block_lava { return 0.0f64 }
+    if state == v.block_bedrock { return -1.0f64 }
+    if state == v.block_oak_leaves || state == v.block_birch_leaves || state == v.block_spruce_leaves { return 0.2f64 }
+    if state == v.block_dirt || state == v.block_grass_block || state == v.block_sand || state == v.block_gravel || state == v.block_clay || state == v.block_farmland || state == v.block_soul_sand { return 0.5f64 }
+    if state == v.block_snow_block { return 0.2f64 }
+    if state == v.block_ice { return 0.5f64 }
+    if state == v.block_oak_planks || state == v.block_oak_log || state == v.block_birch_log || state == v.block_spruce_log || state == v.block_crafting_table || state == v.block_chest || state == v.block_bookshelf || state == v.block_furnace || state == v.block_glass || state == v.block_glass_pane || state == v.block_redstone_lamp || state == v.block_redstone_lamp_lit || state == v.block_oak_door || state == v.block_oak_fence || state == v.block_ladder || state == v.block_pumpkin || state == v.block_melon || state == v.block_brewing_stand { return 2.0f64 }
+    if state == v.block_diamond_block || state == v.block_gold_block || state == v.block_iron_block || state == v.block_redstone_block { return 5.0f64 }
+    if state == v.block_obsidian { return 50.0f64 }
+    if state == v.block_stone || state == v.block_cobblestone || state == v.block_stone_bricks || state == v.block_smooth_stone || state == v.block_sandstone || state == v.block_netherrack || state == v.block_end_stone || state == v.block_purpur_block || state == v.block_bricks || state == v.block_mossy_cobblestone || state == v.block_coal_ore || state == v.block_iron_ore || state == v.block_gold_ore || state == v.block_diamond_ore || state == v.block_redstone_ore || state == v.block_lapis_ore || state == v.block_furnace { return 1.5f64 }
+    if state == v.block_glowstone { return 0.3f64 }
+    if state == v.block_tnt { return 0.0f64 }
+    if state == v.block_wheat || state == v.block_wheat_ripe { return 0.0f64 }
+    if state == v.block_redstone_wire || state == v.block_redstone_torch || state == v.block_lever || state == v.block_lever_on || state == v.block_torch { return 0.0f64 }
+    if state == v.block_oak_fence || state == v.block_anvil { return 5.0f64 }
+    1.0f64
+}
+
+/// The tool class a block is best broken with.
+pub fn block_tool(state: u64, v: bloodcraft.versions.Version) -> u8 {
+    if state == v.block_stone || state == v.block_cobblestone || state == v.block_stone_bricks || state == v.block_smooth_stone || state == v.block_sandstone || state == v.block_netherrack || state == v.block_end_stone || state == v.block_purpur_block || state == v.block_bricks || state == v.block_mossy_cobblestone || state == v.block_furnace || state == v.block_coal_ore || state == v.block_iron_ore || state == v.block_gold_ore || state == v.block_diamond_ore || state == v.block_redstone_ore || state == v.block_lapis_ore || state == v.block_obsidian || state == v.block_diamond_block || state == v.block_gold_block || state == v.block_iron_block || state == v.block_redstone_block || state == v.block_anvil { return bloodcraft.progression.TOOL_PICKAXE }
+    if state == v.block_oak_log || state == v.block_birch_log || state == v.block_spruce_log || state == v.block_oak_planks || state == v.block_oak_fence || state == v.block_oak_door || state == v.block_crafting_table || state == v.block_chest || state == v.block_bookshelf || state == v.block_pumpkin || state == v.block_melon { return bloodcraft.progression.TOOL_AXE }
+    if state == v.block_dirt || state == v.block_grass_block || state == v.block_sand || state == v.block_gravel || state == v.block_clay || state == v.block_farmland || state == v.block_soul_sand || state == v.block_snow_block { return bloodcraft.progression.TOOL_SHOVEL }
+    if state == v.block_oak_leaves || state == v.block_birch_leaves || state == v.block_spruce_leaves { return bloodcraft.progression.TOOL_SHEARS }
+    bloodcraft.progression.TOOL_NONE
+}
+
+/// The tool class and harvest level of an item.
+pub fn tool_of(item: u64, v: bloodcraft.versions.Version) -> (u8, u8) {
+    if item == v.item_wooden_pickaxe || item == v.item_stone_pickaxe || item == v.item_iron_pickaxe || item == v.item_diamond_pickaxe || item == v.item_golden_pickaxe {
+        if item == v.item_wooden_pickaxe || item == v.item_golden_pickaxe { return (bloodcraft.progression.TOOL_PICKAXE, 1u8) }
+        if item == v.item_stone_pickaxe { return (bloodcraft.progression.TOOL_PICKAXE, 2u8) }
+        if item == v.item_iron_pickaxe { return (bloodcraft.progression.TOOL_PICKAXE, 3u8) }
+        return (bloodcraft.progression.TOOL_PICKAXE, 4u8)
+    }
+    if item == v.item_wooden_axe || item == v.item_stone_axe || item == v.item_iron_axe || item == v.item_diamond_axe {
+        if item == v.item_wooden_axe { return (bloodcraft.progression.TOOL_AXE, 1u8) }
+        if item == v.item_stone_axe { return (bloodcraft.progression.TOOL_AXE, 2u8) }
+        if item == v.item_iron_axe { return (bloodcraft.progression.TOOL_AXE, 3u8) }
+        return (bloodcraft.progression.TOOL_AXE, 4u8)
+    }
+    if item == v.item_stone_shovel || item == v.item_iron_shovel || item == v.item_diamond_shovel {
+        if item == v.item_stone_shovel { return (bloodcraft.progression.TOOL_SHOVEL, 2u8) }
+        if item == v.item_iron_shovel { return (bloodcraft.progression.TOOL_SHOVEL, 3u8) }
+        if item == v.item_diamond_shovel { return (bloodcraft.progression.TOOL_SHOVEL, 4u8) }
+        return (bloodcraft.progression.TOOL_SHOVEL, 1u8)
+    }
+    if item == v.item_wooden_sword || item == v.item_stone_sword || item == v.item_iron_sword || item == v.item_diamond_sword || item == v.item_golden_sword {
+        return (bloodcraft.progression.TOOL_SWORD, 1u8)
+    }
+    if item == v.item_shears { return (bloodcraft.progression.TOOL_SHEARS, 1u8) }
+    if item == v.item_wooden_hoe || item == v.item_stone_hoe || item == v.item_iron_hoe || item == v.item_diamond_hoe {
+        return (bloodcraft.progression.TOOL_HOE, 1u8)
+    }
+    (bloodcraft.progression.TOOL_NONE, 0u8)
+}
+
+/// Mining speed multiplier of a tool (hand = 1).
+pub fn tool_speed(item: u64, v: bloodcraft.versions.Version) -> f64 {
+    if item == v.item_wooden_pickaxe || item == v.item_wooden_axe || item == v.item_wooden_sword || item == v.item_wooden_hoe { return 2.0f64 }
+    if item == v.item_stone_pickaxe || item == v.item_stone_axe || item == v.item_stone_sword || item == v.item_stone_shovel || item == v.item_stone_hoe { return 4.0f64 }
+    if item == v.item_iron_pickaxe || item == v.item_iron_axe || item == v.item_iron_sword || item == v.item_iron_shovel || item == v.item_iron_hoe { return 6.0f64 }
+    if item == v.item_diamond_pickaxe || item == v.item_diamond_axe || item == v.item_diamond_sword || item == v.item_diamond_shovel || item == v.item_diamond_hoe { return 8.0f64 }
+    if item == v.item_golden_pickaxe || item == v.item_golden_sword { return 12.0f64 }
+    if item == v.item_shears { return 5.0f64 }
+    1.0f64
+}
+
+/// The minimum tool level needed to get drops from a block.
+pub fn harvest_level(state: u64, v: bloodcraft.versions.Version) -> u8 {
+    if state == v.block_obsidian { return 3u8 }
+    if state == v.block_diamond_ore || state == v.block_gold_ore || state == v.block_diamond_block || state == v.block_gold_block || state == v.block_redstone_ore { return 3u8 }
+    if state == v.block_iron_ore || state == v.block_lapis_ore || state == v.block_iron_block { return 2u8 }
+    if state == v.block_stone || state == v.block_cobblestone || state == v.block_stone_bricks || state == v.block_smooth_stone || state == v.block_sandstone || state == v.block_furnace || state == v.block_coal_ore || state == v.block_netherrack { return 1u8 }
+    0u8
+}
+
+/// Whether `item` is the right tool class and has enough harvest level.
+pub fn can_harvest(state: u64, item: u64, v: bloodcraft.versions.Version) -> bool {
+    let need_class = bloodcraft.progression.block_tool(state, v)
+    let need_level = bloodcraft.progression.harvest_level(state, v)
+    if need_level == 0u8 { return true }
+    let (class, level) = bloodcraft.progression.tool_of(item, v)
+    if need_class == bloodcraft.progression.TOOL_NONE { return true }
+    if class != need_class { return false }
+    level >= need_level
+}
+
+/// Seconds needed to break a block with `item` (0 for instantly breakable).
+pub fn break_seconds(state: u64, item: u64, v: bloodcraft.versions.Version) -> f64 {
+    let h = bloodcraft.progression.hardness(state, v)
+    if h < 0.0f64 { return -1.0f64 }
+    if h == 0.0f64 { return 0.0f64 }
+    let good = bloodcraft.progression.can_harvest(state, item, v)
+    let speed = if good { bloodcraft.progression.tool_speed(item, v) } else { 1.0f64 }
+    let damage = speed / h
+    let penalty = if good { 1.0f64 } else { 3.3333333f64 }
+    // Vanilla: progress per tick = damage / 30 (or /100 when not harvestable), 20 ticks per second.
+    let ticks = 1.0f64 / (damage / 30.0f64 / penalty)
+    if ticks <= 0.0f64 { 0.0f64 } else { ticks / 20.0f64 }
+}
+
+/// Experience dropped when a player mines a block, or 0 for none.
+pub fn mined_xp(state: u64, v: bloodcraft.versions.Version) -> u64 {
+    if state == v.block_coal_ore { return 1u64 }
+    if state == v.block_diamond_ore || state == v.block_redstone_ore || state == v.block_lapis_ore { return 3u64 }
+    if state == v.block_iron_ore || state == v.block_gold_ore { return 2u64 }
+    0u64
+}
+
+test "experience curve matches vanilla thresholds" {
+    assert bloodcraft.progression.xp_for_level(0u64) == 0u64
+    assert bloodcraft.progression.xp_for_level(1u64) == 1u64
+    assert bloodcraft.progression.xp_for_level(16u64) == 256u64
+    assert bloodcraft.progression.xp_for_level(17u64) == 394u64
+    assert bloodcraft.progression.xp_for_level(30u64) == 1395u64
+    assert bloodcraft.progression.xp_for_level(32u64) == 1628u64
+    assert bloodcraft.progression.level_for_xp(0u64) == 0u64
+    assert bloodcraft.progression.level_for_xp(1u64) == 1u64
+    assert bloodcraft.progression.level_for_xp(255u64) == 15u64
+    assert bloodcraft.progression.level_for_xp(394u64) == 17u64
+    assert bloodcraft.progression.xp_progress(1u64) == 0.0f32
+}
+
+test "tools and hardness decide mining time and harvest" {
+    let v = bloodcraft.versions.of(769u64)
+    assert !bloodcraft.progression.can_harvest(v.block_stone, 0u64, v)
+    assert bloodcraft.progression.can_harvest(v.block_stone, v.item_wooden_pickaxe, v)
+    assert !bloodcraft.progression.can_harvest(v.block_diamond_ore, v.item_stone_pickaxe, v)
+    assert bloodcraft.progression.can_harvest(v.block_diamond_ore, v.item_iron_pickaxe, v)
+    assert bloodcraft.progression.can_harvest(v.block_dirt, 0u64, v)
+    let bare = bloodcraft.progression.break_seconds(v.block_stone, 0u64, v)
+    let wood = bloodcraft.progression.break_seconds(v.block_stone, v.item_wooden_pickaxe, v)
+    let diamond = bloodcraft.progression.break_seconds(v.block_stone, v.item_diamond_pickaxe, v)
+    assert bare > wood
+    assert wood > diamond
+    assert bloodcraft.progression.break_seconds(v.block_bedrock, v.item_diamond_pickaxe, v) < 0.0f64
+    assert bloodcraft.progression.break_seconds(v.block_air, 0u64, v) == 0.0f64
+}
+
+test "ore drops grant experience and high-tier blocks need iron" {
+    let v = bloodcraft.versions.of(769u64)
+    assert bloodcraft.progression.mined_xp(v.block_coal_ore, v) == 1u64
+    assert bloodcraft.progression.mined_xp(v.block_diamond_ore, v) == 3u64
+    assert bloodcraft.progression.mined_xp(v.block_dirt, v) == 0u64
+    assert bloodcraft.progression.harvest_level(v.block_obsidian, v) == 3u8
+    assert bloodcraft.progression.tool_of(v.item_diamond_pickaxe, v).1 == 4u8
+}

@@ -2,6 +2,9 @@ namespace bloodcraft.config
 
 // Server configuration: a small key=value file (bloodcraft.conf) with sane
 // defaults. Missing keys keep their default values, so an empty file works.
+// Three profiles (balanced, vanilla, minimal) provide starting points and
+// explicit keys always win over the profile. Environment variables named
+// BLOODCRAFT_<KEY> (dashes become underscores) override the file.
 
 pub struct Config {
     pub motd: str = "Bloodcraft",
@@ -17,6 +20,12 @@ pub struct Config {
     pub proxy_forwarding: str = "off",
     pub bedrock_port: u64 = 19132u64,
     pub bedrock_enabled: bool = true,
+    pub profile: str = "balanced",
+    pub natural_spawning: bool = true,
+    pub backup_dir: str = "data/backups",
+    pub backup_keep: u64 = 10u64,
+    pub backup_interval: u64 = 0u64,
+    pub effects_enabled: bool = true,
 }
 
 pub fn default() -> Config {
@@ -27,29 +36,97 @@ fn parse_bool(text: str) -> bool {
     text == "1" || text == "true" || text == "on" || text == "yes"
 }
 
-/// Parses a key=value configuration file.
+/// Applies a named profile on top of the defaults. Unknown names keep the
+/// balanced defaults and return false.
+pub fn apply_profile(mut c: Config, name: str) -> bool {
+    if name == "balanced" {
+        c.profile = "balanced".clone()
+        return true
+    }
+    if name == "vanilla" {
+        c.profile = "vanilla".clone()
+        c.max_mobs = 70u64
+        c.view_distance = 10u64
+        c.spawn_protection = 16u64
+        c.natural_spawning = true
+        c.effects_enabled = true
+        c.day_cycle = true
+        c.bedrock_enabled = true
+        return true
+    }
+    if name == "minimal" {
+        c.profile = "minimal".clone()
+        c.max_mobs = 8u64
+        c.view_distance = 4u64
+        c.natural_spawning = false
+        c.effects_enabled = false
+        c.backup_interval = 0u64
+        c.bedrock_enabled = false
+        return true
+    }
+    false
+}
+
+/// Sets one key on `c`. Returns false for unknown keys.
+pub fn set_key(mut c: Config, key: str, value: str) -> bool {
+    if key == "profile" {
+        if !bloodcraft.config.apply_profile(mut c, value) { c.profile = value.clone() }
+    } else if key == "motd" { c.motd = value.clone() }
+    else if key == "max-players" { c.max_players = bloodcraft.config.parse_u64(value, c.max_players) }
+    else if key == "view-distance" { c.view_distance = bloodcraft.config.parse_u64(value, c.view_distance) }
+    else if key == "difficulty" { c.difficulty = bloodcraft.config.parse_u64(value, c.difficulty) }
+    else if key == "online-mode" { c.online_mode = bloodcraft.config.parse_bool(value) }
+    else if key == "pvp" { c.pvp = bloodcraft.config.parse_bool(value) }
+    else if key == "hardcore" { c.hardcore = bloodcraft.config.parse_bool(value) }
+    else if key == "max-mobs" { c.max_mobs = bloodcraft.config.parse_u64(value, c.max_mobs) }
+    else if key == "day-cycle" { c.day_cycle = bloodcraft.config.parse_bool(value) }
+    else if key == "spawn-protection" { c.spawn_protection = bloodcraft.config.parse_u64(value, c.spawn_protection) }
+    else if key == "proxy-forwarding" { c.proxy_forwarding = value.clone() }
+    else if key == "bedrock-port" { c.bedrock_port = bloodcraft.config.parse_u64(value, c.bedrock_port) }
+    else if key == "bedrock-enabled" { c.bedrock_enabled = bloodcraft.config.parse_bool(value) }
+    else if key == "natural-spawning" { c.natural_spawning = bloodcraft.config.parse_bool(value) }
+    else if key == "backup-dir" { c.backup_dir = value.clone() }
+    else if key == "backup-keep" { c.backup_keep = bloodcraft.config.parse_u64(value, c.backup_keep) }
+    else if key == "backup-interval" { c.backup_interval = bloodcraft.config.parse_u64(value, c.backup_interval) }
+    else if key == "effects-enabled" { c.effects_enabled = bloodcraft.config.parse_bool(value) }
+    else { return false }
+    true
+}
+
+fn profile_of_line(line: str) -> Option<str> {
+    if !line.starts_with("profile") { return .None }
+    let at = try { line.find("=")? } catch { std.NotFound { .. } => return .None }
+    let key = line[0u64..at].trim()
+    if key != "profile" { return .None }
+    let value = line[at + 1u64..line.len()].trim()
+    .Some(value.clone())
+}
+
+/// Parses a key=value configuration file. The profile is applied first so
+/// explicit keys (even those written before `profile=`) override it.
 pub fn parse(text: str) -> Config {
     let out = bloodcraft.config.default()
     let lines = text.lines()
     for i in 0..lines.len() {
         let line = lines[i].trim()
         if line.is_empty() || line.starts_with("#") { continue }
+        let found = bloodcraft.config.profile_of_line(line)
+        if found is .Some(name) {
+            if !bloodcraft.config.apply_profile(mut out, name) { out.profile = name.clone() }
+            break
+        }
+    }
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") { continue }
         let at = try { line.find("=")? } catch { std.NotFound { .. } => continue }
         let key = line[0u64..at].trim()
         let value = line[at + 1u64..line.len()].trim()
-        if key == "motd" { out.motd = value.clone() }
-        else if key == "max-players" { out.max_players = bloodcraft.config.parse_u64(value, out.max_players) }
-        else if key == "view-distance" { out.view_distance = bloodcraft.config.parse_u64(value, out.view_distance) }
-        else if key == "difficulty" { out.difficulty = bloodcraft.config.parse_u64(value, out.difficulty) }
-        else if key == "online-mode" { out.online_mode = bloodcraft.config.parse_bool(value) }
-        else if key == "pvp" { out.pvp = bloodcraft.config.parse_bool(value) }
-        else if key == "hardcore" { out.hardcore = bloodcraft.config.parse_bool(value) }
-        else if key == "max-mobs" { out.max_mobs = bloodcraft.config.parse_u64(value, out.max_mobs) }
-        else if key == "day-cycle" { out.day_cycle = bloodcraft.config.parse_bool(value) }
-        else if key == "spawn-protection" { out.spawn_protection = bloodcraft.config.parse_u64(value, out.spawn_protection) }
-        else if key == "proxy-forwarding" { out.proxy_forwarding = value.clone() }
-        else if key == "bedrock-port" { out.bedrock_port = bloodcraft.config.parse_u64(value, out.bedrock_port) }
-        else if key == "bedrock-enabled" { out.bedrock_enabled = bloodcraft.config.parse_bool(value) }
+        if key == "profile" {
+            out.profile = value.clone()
+        } else {
+            let _ = bloodcraft.config.set_key(mut out, key.clone(), value.clone())
+        }
     }
     out
 }
@@ -58,17 +135,48 @@ fn parse_u64(text: str, fallback: u64) -> u64 {
     try { std.num.parse_u64(text)? } catch { std.Malformed { .. } => fallback, std.Overflow { .. } => fallback }
 }
 
-/// Reads `path`; a missing or unreadable file yields defaults.
-pub fn load(path: str) -> Config needs { std.sys.Fs } {
+/// Reads `path`, applies env overrides. A missing or unreadable file yields
+/// defaults (plus any environment overrides).
+pub fn load(path: str) -> Config needs { std.sys.Fs, std.sys.Env } {
     let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
-    bloodcraft.config.parse(text)
+    let c = bloodcraft.config.parse(text)
+    let profile = std.sys.Env.var("BLOODCRAFT_PROFILE") ?? ""
+    if !profile.is_empty() { let _ = bloodcraft.config.set_key(mut c, "profile".clone(), profile.clone()) }
+    let keys = [
+        ("motd", "BLOODCRAFT_MOTD"),
+        ("max-players", "BLOODCRAFT_MAX_PLAYERS"),
+        ("view-distance", "BLOODCRAFT_VIEW_DISTANCE"),
+        ("difficulty", "BLOODCRAFT_DIFFICULTY"),
+        ("online-mode", "BLOODCRAFT_ONLINE_MODE"),
+        ("pvp", "BLOODCRAFT_PVP"),
+        ("hardcore", "BLOODCRAFT_HARDCORE"),
+        ("max-mobs", "BLOODCRAFT_MAX_MOBS"),
+        ("day-cycle", "BLOODCRAFT_DAY_CYCLE"),
+        ("spawn-protection", "BLOODCRAFT_SPAWN_PROTECTION"),
+        ("proxy-forwarding", "BLOODCRAFT_PROXY_FORWARDING"),
+        ("bedrock-port", "BLOODCRAFT_BEDROCK_PORT"),
+        ("bedrock-enabled", "BLOODCRAFT_BEDROCK_ENABLED"),
+        ("natural-spawning", "BLOODCRAFT_NATURAL_SPAWNING"),
+        ("backup-dir", "BLOODCRAFT_BACKUP_DIR"),
+        ("backup-keep", "BLOODCRAFT_BACKUP_KEEP"),
+        ("backup-interval", "BLOODCRAFT_BACKUP_INTERVAL"),
+        ("effects-enabled", "BLOODCRAFT_EFFECTS_ENABLED"),
+    ]
+    for i in 0..keys.len() {
+        let (key, env) = keys[i]
+        let held = std.sys.Env.var(env)
+        if held is .Some(value) {
+            let _ = bloodcraft.config.set_key(mut c, key.clone(), value.clone())
+        }
+    }
+    c
 }
 
 /// Writes a documented default file when none exists.
 pub fn write_default(path: str) needs { std.sys.Fs } {
     let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => true }
     if exists { return }
-    let text = "# Bloodcraft server configuration\nmotd=Bloodcraft\nmax-players=20\nview-distance=8\ndifficulty=1\nonline-mode=false\npvp=true\nhardcore=false\nmax-mobs=24\nday-cycle=true\nspawn-protection=16\nproxy-forwarding=off\nbedrock-port=19132\nbedrock-enabled=true\n"
+    let text = "# Bloodcraft server configuration\n# profile=balanced|vanilla|minimal\nmotd=Bloodcraft\nmax-players=20\nview-distance=8\ndifficulty=1\nonline-mode=false\npvp=true\nhardcore=false\nmax-mobs=24\nday-cycle=true\nspawn-protection=16\nproxy-forwarding=off\nbedrock-port=19132\nbedrock-enabled=true\nnatural-spawning=true\nbackup-dir=data/backups\nbackup-keep=10\nbackup-interval=0\neffects-enabled=true\n"
     let _ = try { std.sys.write_text(path, text.clone())? } catch { std.sys.IoError { .. } => () }
 }
 
@@ -85,4 +193,27 @@ test "keys override defaults" {
     assert c.max_players == 100u64
     assert c.online_mode
     assert c.difficulty == 3u64
+}
+
+test "profiles provide starting points and explicit keys win regardless of order" {
+    let vanilla = bloodcraft.config.parse("profile=vanilla\n")
+    assert vanilla.max_mobs == 70u64
+    assert vanilla.view_distance == 10u64
+    let minimal = bloodcraft.config.parse("max-mobs=40\nprofile=minimal\n")
+    assert minimal.max_mobs == 40u64
+    assert minimal.view_distance == 4u64
+    assert !minimal.bedrock_enabled
+    assert !minimal.natural_spawning
+    let balanced = bloodcraft.config.parse("profile=balanced\n")
+    assert balanced.max_mobs == 24u64
+    assert balanced.backup_keep == 10u64
+}
+
+test "new keys parse and unknown keys are ignored" {
+    let c = bloodcraft.config.parse("natural-spawning=false\nbackup-dir=beta\nbackup-keep=3\nbackup-interval=600\neffects-enabled=no\nunknown-key=42\n")
+    assert !c.natural_spawning
+    assert c.backup_dir == "beta"
+    assert c.backup_keep == 3u64
+    assert c.backup_interval == 600u64
+    assert !c.effects_enabled
 }

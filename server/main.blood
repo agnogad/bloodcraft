@@ -27,7 +27,7 @@ pub fn data_dir() -> str needs { std.sys.Env } {
 }
 
 /// Runs the server until the poll queue fails.
-pub fn serve(p: u16, registry_dir: str) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } {
+pub fn serve(p: u16, registry_dir: str) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock } {
     let listener = try {
         std.sys.Net.listen(std.sys.SocketAddr.unspecified(p), std.sys.ListenOptions {})?
     } catch {
@@ -58,6 +58,7 @@ pub fn serve(p: u16, registry_dir: str) -> std.sys.IoError needs { std.sys.Poll,
     let cfg_path = std.sys.Env.var("BLOODCRAFT_CONFIG") ?? "bloodcraft.conf"
     bloodcraft.config.write_default(cfg_path)
     s.config = bloodcraft.config.load(cfg_path)
+    s.backup_dir = s.config.backup_dir.clone()
     s.players_dir = std.path.join(registry_dir, "../players")
     bloodcraft.net.load_world(mut s)
     bloodcraft.net.load_admin(mut s)
@@ -100,6 +101,8 @@ pub fn serve(p: u16, registry_dir: str) -> std.sys.IoError needs { std.sys.Poll,
         let failed: Option<std.sys.IoError> = try {
             // 50 ms tick: short enough for keep-alives, long enough to idle cheaply.
             let _ = std.sys.Poll.wait(mut mut_q, mut ready, .Some(bloodcraft_server.TICK_MS * 1000000u64))?;
+            // Measure how long the tick's work takes, excluding the poll sleep.
+            let tick_start = std.sys.Clock.now()
             for i in 0..ready.len() {
                 let ev = ready[i]
                 if ev.token.raw == bloodcraft.net.LISTENER_TOKEN {
@@ -135,6 +138,10 @@ pub fn serve(p: u16, registry_dir: str) -> std.sys.IoError needs { std.sys.Poll,
             if ticks % 600u64 == 0u64 {
                 bloodcraft.net.save_all_players(mut s)
             }
+            if ticks > 0u64 && s.config.backup_interval > 0u64 && ticks % s.config.backup_interval == 0u64 {
+                let _ = bloodcraft.net.create_backup(mut s, "auto")
+            }
+            bloodcraft.telemetry.record(mut s.metrics, std.sys.Clock.now() - tick_start)
             .None
         } catch { err => .Some(err) }
         match failed {
@@ -150,7 +157,7 @@ pub fn serve(p: u16, registry_dir: str) -> std.sys.IoError needs { std.sys.Poll,
     stopped
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Process } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let p = bloodcraft_server.port()
     let dir = bloodcraft_server.data_dir()
     let stopped = bloodcraft_server.serve(p, dir)

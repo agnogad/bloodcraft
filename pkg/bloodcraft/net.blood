@@ -226,6 +226,10 @@ pub struct Server {
     banned: Set<str>,
     whitelist_on: bool = false,
     plugins: Vec<bloodcraft.plugins.Plugin>,
+    /// Rolling tick metrics for /tps, /mspt and /bloodcraft status.
+    metrics: bloodcraft.telemetry.Metrics = bloodcraft.telemetry.Metrics.new(),
+    /// Backup snapshot directory (mirrors config.backup_dir).
+    backup_dir: str = "data/backups",
 }
 
 pub fn Server.new() -> Server {
@@ -504,8 +508,8 @@ pub fn drive(mut s: Server, fd: i32, mut c: Client) needs { std.sys.Fs, std.sys.
                 c.conn.mobs_killed = pd.mobs_killed
                 c.conn.deaths = pd.deaths
                 c.conn.xp_total = pd.xp_total
-                c.conn.xp_level = pd.xp_level
-                c.conn.xp_bar = ((pd.xp_total % 100u64).to_f64() / 100.0f64).to_f32()
+                c.conn.xp_level = bloodcraft.progression.level_for_xp(pd.xp_total)
+                c.conn.xp_bar = bloodcraft.progression.xp_progress(pd.xp_total)
                 if pd.inv.len() == 41u64 { c.conn.inv = pd.inv.clone() }
             }
             bloodcraft.conn.Conn.send_join_burst(mut c.conn)
@@ -528,6 +532,7 @@ pub fn drive(mut s: Server, fd: i32, mut c: Client) needs { std.sys.Fs, std.sys.
                     c.conn.send(bloodcraft.packets.play_system_chat(c.conn.version, msg.clone()))
                 }
             }
+            bloodcraft.net.dispatch_event(mut s, mut c.conn, "join")
         }
         let lines = c.conn.take_chat()
         for i in 0..lines.len() {
@@ -537,10 +542,25 @@ pub fn drive(mut s: Server, fd: i32, mut c: Client) needs { std.sys.Fs, std.sys.
             } else if line.starts_with("PLUGINCMD:") {
                 bloodcraft.net.handle_plugin(mut s, mut c.conn, line)
             } else {
+                if line.starts_with("<") {
+                    bloodcraft.net.dispatch_event(mut s, mut c.conn, "chat")
+                }
                 s.pending_chat.push(line.clone())
             }
         }
+        if c.conn.died_now {
+            c.conn.died_now = false
+            bloodcraft.net.dispatch_event(mut s, mut c.conn, "death")
+        }
         let edits = c.conn.take_edits()
+        if edits.len() > 0u64 {
+            let first_state = edits[0].state
+            if first_state == bloodcraft.world.AIR {
+                bloodcraft.net.dispatch_event(mut s, mut c.conn, "break")
+            } else {
+                bloodcraft.net.dispatch_event(mut s, mut c.conn, "place")
+            }
+        }
         for i in 0..edits.len() {
             s.pending_edits.push(edits[i])
         }
@@ -1516,16 +1536,37 @@ pub fn tick_survival(mut s: Server) {
         let .Some(c) = held else { continue }
         let mut_c = c
         if mut_c.conn.state is .Play && !mut_c.conn.dead {
-            if s.survival_tick % 4u64 == 0u64 && mut_c.conn.food > 0u64 {
-                mut_c.conn.food -= 1u64
+            if s.config.effects_enabled {
+                let regen = bloodcraft.effects.regen_per_sec(mut_c.conn.effects)
+                if regen > 0.0f64 && mut_c.conn.hp < mut_c.conn.max_hp {
+                    mut_c.conn.hp += regen
+                    if mut_c.conn.hp > mut_c.conn.max_hp { mut_c.conn.hp = mut_c.conn.max_hp }
+                    mut_c.conn.send(bloodcraft.packets.play_update_health(mut_c.conn.version, mut_c.conn.hp.to_f32()))
+                }
+                let dot = bloodcraft.effects.damage_per_sec(mut_c.conn.effects)
+                if dot > 0.0f64 && !mut_c.conn.dead {
+                    let room = mut_c.conn.hp - 1.0f64
+                    if room > 0.0f64 {
+                        let hit = if dot < room { dot } else { room }
+                        bloodcraft.conn.hurt_raw(mut mut_c.conn, hit, "You died from poison")
+                    }
+                }
             }
-            if mut_c.conn.food == 0u64 && s.survival_tick % 4u64 == 0u64 {
-                bloodcraft.conn.hurt(mut mut_c.conn, 1.0f64, "You starved to death")
-            } else if mut_c.conn.food >= 18u64 && mut_c.conn.hp < mut_c.conn.max_hp && s.survival_tick % 2u64 == 0u64 {
-                mut_c.conn.hp += 1.0f64
-                if mut_c.conn.hp > mut_c.conn.max_hp { mut_c.conn.hp = mut_c.conn.max_hp }
-                mut_c.conn.send(bloodcraft.packets.play_update_health(mut_c.conn.version, mut_c.conn.hp.to_f32()))
+            if !mut_c.conn.dead {
+                if s.survival_tick % 4u64 == 0u64 && mut_c.conn.food > 0u64 {
+                    mut_c.conn.food -= 1u64
+                }
+                if mut_c.conn.food == 0u64 && s.survival_tick % 4u64 == 0u64 {
+                    bloodcraft.conn.hurt_raw(mut mut_c.conn, 1.0f64, "You starved to death")
+                } else if mut_c.conn.food >= 18u64 && mut_c.conn.hp < mut_c.conn.max_hp && s.survival_tick % 2u64 == 0u64 {
+                    mut_c.conn.hp += 1.0f64
+                    if mut_c.conn.hp > mut_c.conn.max_hp { mut_c.conn.hp = mut_c.conn.max_hp }
+                    mut_c.conn.send(bloodcraft.packets.play_update_health(mut_c.conn.version, mut_c.conn.hp.to_f32()))
+                }
             }
+        }
+        if mut_c.conn.state is .Play && s.config.effects_enabled && mut_c.conn.effects.len() > 0u64 {
+            bloodcraft.effects.tick_effects(mut mut_c.conn.effects)
         }
         s.clients.insert(fd, move mut_c)
     }
@@ -1565,12 +1606,16 @@ pub fn load_admin(mut s: Server) needs { std.sys.Fs } {
 }
 
 /// Handles an ADMIN: line produced by a player command.
-pub fn handle_admin(mut s: Server, mut c: bloodcraft.conn.Conn, line: str) needs { std.sys.Fs } {
+pub fn handle_admin(mut s: Server, mut c: bloodcraft.conn.Conn, line: str) needs { std.sys.Fs, std.sys.Env } {
     let body = line[6u64..line.len()].clone()
     let parts = body.split("|")
     if parts.len() == 0u64 { return }
     let action = parts[0]
     let arg = if parts.len() >= 2u64 { parts[1].trim() } else { "" }
+    if action == "BC" {
+        bloodcraft.net.handle_bc(mut s, mut c, arg.clone())
+        return
+    }
     if !c.is_op {
         c.send(bloodcraft.packets.play_system_chat(c.version, "You must be an operator to do that"))
         return
@@ -1656,6 +1701,145 @@ pub fn handle_admin(mut s: Server, mut c: bloodcraft.conn.Conn, line: str) needs
 }
 
 
+/// Creates one backup snapshot and returns its path (empty on failure).
+pub fn create_backup(mut s: Server, label: str) -> str needs { std.sys.Fs } {
+    let index = bloodcraft.backup.next_index(s.backup_dir)
+    bloodcraft.backup.create(s.backup_dir, s.world_path, s.players_dir, index, label, s.config.backup_keep)
+}
+
+/// Joins all names in a plugin list for display.
+fn plugin_names(s: Server) -> str {
+    let names = ""
+    for i in 0..s.plugins.len() {
+        if i > 0u64 { names.push(", ") }
+        names.push(s.plugins[i].name.clone())
+    }
+    names
+}
+
+/// Lists the names of players currently in play.
+fn player_names(s: Server) -> str {
+    let names = ""
+    let mut_n = 0u64
+    let fds = Vec.with_capacity(s.clients.len())
+    for fd in s.clients.keys_view() { fds.push(fd) }
+    for i in 0..fds.len() {
+        let held = s.clients.get_view(fds[i])
+        if held is .Some(p) {
+            if p.conn.state is .Play {
+                if mut_n > 0u64 { names.push(", ") }
+                names.push(p.conn.username.clone())
+                mut_n += 1u64
+            }
+        }
+    }
+    names
+}
+
+/// Handles /bloodcraft and /bc subcommands. Read-only subcommands work for
+/// everyone; mutating ones require an operator.
+pub fn handle_bc(mut s: Server, mut c: bloodcraft.conn.Conn, cmd: str) needs { std.sys.Fs, std.sys.Env } {
+    let text = cmd.trim()
+    let words = text.split(" ")
+    let sub = if words.len() > 0u64 && !words[0].is_empty() { words[0] } else { "help" }
+    let read_only = sub == "help" || sub == "status" || sub == "tps" || sub == "mspt" || sub == "players" || sub == "worlds" || sub == "plugins" || sub == "backups"
+    if !read_only && !c.is_op {
+        c.send(bloodcraft.packets.play_system_chat(c.version, "You must be an operator to run /bloodcraft $sub"))
+        return
+    }
+    let m = s.metrics
+    if sub == "help" {
+        c.send(bloodcraft.packets.play_system_chat(c.version, "/bloodcraft help | status | tps | mspt | players | worlds | plugins | backups | backup [label] | save | reload"))
+    } else if sub == "tps" {
+        let msg = "TPS: ${bloodcraft.telemetry.fmt2(bloodcraft.telemetry.tps(m))} (avg ${bloodcraft.telemetry.fmt2(bloodcraft.telemetry.avg_ms(m))} ms, peak ${bloodcraft.telemetry.fmt2(bloodcraft.telemetry.peak_ms(m))} ms, ${m.overruns} overruns)"
+        c.send(bloodcraft.packets.play_system_chat(c.version, msg))
+    } else if sub == "mspt" {
+        let msg = "MSPT: avg ${bloodcraft.telemetry.fmt2(bloodcraft.telemetry.avg_ms(m))} · min ${bloodcraft.telemetry.fmt2(bloodcraft.telemetry.min_ms(m))} · max ${bloodcraft.telemetry.fmt2(bloodcraft.telemetry.max_ms(m))} · last ${bloodcraft.telemetry.fmt2(bloodcraft.telemetry.last_ms(m))} · lifetime ${bloodcraft.telemetry.fmt2(bloodcraft.telemetry.lifetime_avg_ms(m))}"
+        c.send(bloodcraft.packets.play_system_chat(c.version, msg))
+    } else if sub == "status" {
+        let online = bloodcraft.net.player_count(s)
+        let msg = "Bloodcraft · ${s.config.motd} · profile ${s.config.profile} · ${online}/${s.config.max_players} players · ${bloodcraft.telemetry.fmt2(bloodcraft.telemetry.tps(m))} TPS · ${bloodcraft.telemetry.fmt2(bloodcraft.telemetry.avg_ms(m))} ms avg · uptime ${bloodcraft.telemetry.fmt_uptime(bloodcraft.telemetry.uptime_secs(m))} · ${s.mobs.len()} mobs · ${s.plugins.len()} plugins"
+        c.send(bloodcraft.packets.play_system_chat(c.version, msg))
+    } else if sub == "players" {
+        let n = bloodcraft.net.player_count(s)
+        let names = bloodcraft.net.player_names(s)
+        let msg = if n == 0u64 { "No players online".clone() } else { "Online (${n}): $names" }
+        c.send(bloodcraft.packets.play_system_chat(c.version, msg))
+    } else if sub == "worlds" {
+        let msg = "World: ${s.world_path} · ${s.world.overrides.len()} edits · ${s.crops.len()} crops · ${s.tnt.len()} armed TNT · time ${s.world_time} · dimension ${c.dimension_name}"
+        c.send(bloodcraft.packets.play_system_chat(c.version, msg))
+    } else if sub == "plugins" {
+        let names = bloodcraft.net.plugin_names(s)
+        let msg = if names.is_empty() { "No plugins loaded".clone() } else { "Plugins (${s.plugins.len()}): $names" }
+        c.send(bloodcraft.packets.play_system_chat(c.version, msg))
+    } else if sub == "backups" {
+        let files = bloodcraft.backup.list(s.backup_dir)
+        if files.len() == 0u64 {
+            c.send(bloodcraft.packets.play_system_chat(c.version, "No backups in ${s.backup_dir}"))
+        } else {
+            let names = ""
+            for i in 0..files.len() {
+                if i > 0u64 { names.push(", ") }
+                names.push(files[i].clone())
+            }
+            c.send(bloodcraft.packets.play_system_chat(c.version, "Backups (${files.len()}): $names"))
+        }
+    } else if sub == "backup" {
+        let label = if text.len() > 6u64 { text[6u64..text.len()].trim() } else { "" }
+        let path = bloodcraft.net.create_backup(mut s, label.clone())
+        if path.is_empty() {
+            c.send(bloodcraft.packets.play_system_chat(c.version, "Backup failed — check ${s.backup_dir}"))
+        } else {
+            c.send(bloodcraft.packets.play_system_chat(c.version, "Backup created: $path"))
+        }
+    } else if sub == "save" {
+        bloodcraft.net.save_world(mut s)
+        bloodcraft.net.save_all_players(mut s)
+        c.send(bloodcraft.packets.play_system_chat(c.version, "Saved world and players"))
+    } else if sub == "reload" {
+        let cfg_path = std.sys.Env.var("BLOODCRAFT_CONFIG") ?? "bloodcraft.conf"
+        s.config = bloodcraft.config.load(cfg_path)
+        s.backup_dir = s.config.backup_dir.clone()
+        let plugins_dir = std.sys.Env.var("BLOODCRAFT_PLUGINS") ?? "plugins"
+        s.plugins = bloodcraft.plugins.load_dir(plugins_dir)
+        let msg = "Reloaded ${cfg_path} (profile ${s.config.profile}) and ${s.plugins.len()} plugins"
+        c.send(bloodcraft.packets.play_system_chat(c.version, msg))
+    } else {
+        c.send(bloodcraft.packets.play_system_chat(c.version, "Unknown subcommand: $sub — try /bloodcraft help"))
+    }
+}
+
+/// Runs plugin event hooks: sends hook text and/or invokes external programs
+/// with `event <name> <player>` arguments.
+pub fn dispatch_event(mut s: Server, mut c: bloodcraft.conn.Conn, event: str) needs { std.sys.Process } {
+    for i in 0..s.plugins.len() {
+        let p = s.plugins[i]
+        for j in 0..p.events.len() {
+            let ev = p.events[j]
+            if ev.event != event { continue }
+            if !ev.text.is_empty() {
+                c.send(bloodcraft.packets.play_system_chat(c.version, ev.text.clone()))
+            }
+            if !p.exec_path.is_empty() {
+                let args = Vec.with_capacity(p.exec_args.len() + 3u64)
+                for ai in 0..p.exec_args.len() { args.push(p.exec_args[ai].clone()) }
+                args.push("event".clone())
+                args.push(event.clone())
+                args.push(c.username.clone())
+                let proc = std.sys.Command { program: p.exec_path.clone(), args, cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 2000000000u64 }
+                let out: Option<std.sys.BytesOutput> = try { Option.Some(std.sys.run_bytes(proc, 16384u64)?) } catch { std.sys.IoError { .. } => Option.None }
+                if out is .Some(result) {
+                    let text = try { std.text.from_utf8(result.stdout)? } catch { std.Malformed { .. } => "" }
+                    let trimmed = text.trim()
+                    if !trimmed.is_empty() {
+                        c.send(bloodcraft.packets.play_system_chat(c.version, trimmed.clone()))
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Executes a plugin command (or lists loaded plugins).
 pub fn handle_plugin(mut s: Server, mut c: bloodcraft.conn.Conn, line: str) needs { std.sys.Process } {
     let cmd = line[10u64..line.len()].trim()
@@ -1722,6 +1906,10 @@ pub fn save_player(mut s: Server, c: bloodcraft.conn.Conn) needs { std.sys.Fs } 
         xp_total: c.xp_total, xp_level: c.xp_level, inv,
     }
     bloodcraft.playerdb.save(s.players_dir, c.username, d)
+    // Also mirror the player as a vanilla-shaped uncompressed NBT document.
+    let nbt_bytes = bloodcraft.nbt.encode(bloodcraft.nbt.player_to_nbt(c))
+    let nbt_path = std.path.join(s.players_dir, "${c.username}.nbt")
+    let _ = try { std.sys.Fs.write(nbt_path, nbt_bytes)? } catch { std.sys.IoError { .. } => () }
 }
 
 /// Saves every player currently in play.
@@ -1740,7 +1928,7 @@ pub fn save_all_players(mut s: Server) needs { std.sys.Fs } {
 
 /// Natural mob spawning and far-away despawning, respecting max-mobs.
 pub fn tick_spawning(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
-    if s.config.max_mobs == 0u64 { return }
+    if s.config.max_mobs == 0u64 || !s.config.natural_spawning { return }
     let fds = Vec.with_capacity(s.clients.len())
     for fd in s.clients.keys_view() { fds.push(fd) }
     if fds.len() == 0u64 { return }
@@ -1871,4 +2059,25 @@ test "packed positions round trip" {
 test "packed chunk keys are distinct" {
     assert bloodcraft.net.pack_chunk(0i64, 0i64) != bloodcraft.net.pack_chunk(1i64, 0i64)
     assert bloodcraft.net.pack_chunk(-1i64, 0i64) != bloodcraft.net.pack_chunk(0i64, 0i64)
+}
+
+test "bloodcraft status subcommands answer with live metrics" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = bloodcraft.net.Server.new()
+        let c = bloodcraft.conn.Conn.new(1i32)
+        c.state = .Play
+        bloodcraft.telemetry.record(mut s.metrics, 5000000u64)
+        let before = c.outbox.len()
+        bloodcraft.net.handle_bc(mut s, mut c, "tps")
+        assert c.outbox.len() > before
+        let mid = c.outbox.len()
+        bloodcraft.net.handle_bc(mut s, mut c, "mspt")
+        assert c.outbox.len() > mid
+        let mid2 = c.outbox.len()
+        bloodcraft.net.handle_bc(mut s, mut c, "status")
+        assert c.outbox.len() > mid2
+        let mid3 = c.outbox.len()
+        bloodcraft.net.handle_bc(mut s, mut c, "help")
+        assert c.outbox.len() > mid3
+    }
 }

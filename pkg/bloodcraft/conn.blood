@@ -77,6 +77,10 @@ pub struct Conn {
     max_hp: f64 = 20.0f64,
     food: u64 = 20u64,
     dead: bool = false,
+    /// Active status effects (potion effects), ticked once per second.
+    effects: Vec<bloodcraft.effects.ActiveEffect> = Vec.new(),
+    /// Set when the player died this tick, so the server can fire death hooks.
+    died_now: bool = false,
     /// Player inventory (41 slots, 9..40 used).
     inv: Vec<bloodcraft.gameplay.Stack> = Vec.new(),
     /// Statistics for the statistics screen and /stats.
@@ -505,16 +509,21 @@ fn on_block_dig(mut c: Conn, mut r: bloodcraft.protocol.Reader) {
     if status == 2u64 || status == 0u64 || status == 3u64 {
         c.edits.push(BlockEdit { x, y, z, state: bloodcraft.world.AIR })
         c.blocks_mined += 1u64
-        bloodcraft.conn.add_xp(mut c, 1u64)
         if c.gamemode == 0u8 {
             let v = c.version
             let base = bloodcraft.terrain.block_at(v, x, y, z)
-            let drop = bloodcraft.gameplay.block_drop(base, v)
-            if drop != 0u64 {
-                let leftover = bloodcraft.gameplay.add_item(mut c.inv, drop, 1u64)
-                bloodcraft.conn.sync_inventory(mut c)
-                let _ = leftover
+            let slot = 36u64 + c.held_slot.to_u64()
+            let held = if slot < c.inv.len() { c.inv[slot].item } else { 0u64 }
+            if base != bloodcraft.world.AIR && bloodcraft.progression.can_harvest(base, held, v) {
+                let drop = bloodcraft.gameplay.block_drop(base, v)
+                if drop != 0u64 {
+                    let leftover = bloodcraft.gameplay.add_item(mut c.inv, drop, 1u64)
+                    bloodcraft.conn.sync_inventory(mut c)
+                    let _ = leftover
+                }
             }
+            let xp = bloodcraft.progression.mined_xp(base, v)
+            if xp > 0u64 { bloodcraft.conn.add_xp(mut c, xp) }
         }
     }
 }
@@ -586,7 +595,7 @@ fn run_command(mut c: Conn, cmd: str) {
     if cmd == "list" {
         c.chat_out.push("Bloodcraft: 1 player online")
     } else if cmd == "help" {
-        c.chat_out.push("Bloodcraft commands: /list, /help, /spawn, /pos, /time, /gamemode, /dimension, /give, /heal, /damage, /kill, /craft, /smelt, /map, /stats, /advancements, /chest, /seed, /tp, /summon")
+        c.chat_out.push("Bloodcraft commands: /list, /help, /spawn, /pos, /time, /gamemode, /dimension, /give, /heal, /damage, /kill, /craft, /smelt, /map, /stats, /advancements, /chest, /seed, /tp, /summon, /effect, /effects, /tps, /mspt, /bloodcraft")
     } else if cmd == "spawn" {
         let sy = bloodcraft.terrain.height_at(0i64, 0i64) + 1i64
         bloodcraft.conn.teleport(mut c, 0.5f64, sy.to_f64(), 0.5f64)
@@ -653,7 +662,7 @@ fn run_command(mut c: Conn, cmd: str) {
         c.send(bloodcraft.packets.play_update_health(c.version, c.hp.to_f32()))
         c.chat_out.push("Healed to full health")
     } else if cmd == "kill" {
-        bloodcraft.conn.hurt(mut c, 100.0f64, "You died")
+        bloodcraft.conn.hurt_raw(mut c, 100.0f64, "You died")
     } else if cmd.starts_with("damage ") {
         let amount = bloodcraft.conn.parse_num(cmd[7u64..cmd.len()])
         if amount > 0.0f64 {
@@ -706,7 +715,48 @@ fn run_command(mut c: Conn, cmd: str) {
         bloodcraft.conn.sync_inventory(mut c)
         c.chat_out.push("Cleared inventory")
     } else if cmd == "tps" {
-        c.chat_out.push("20.0 TPS (fixed 50 ms tick)")
+        c.chat_out.push("ADMIN:BC|tps")
+    } else if cmd == "mspt" {
+        c.chat_out.push("ADMIN:BC|mspt")
+    } else if cmd == "bloodcraft" || cmd.starts_with("bloodcraft ") || cmd == "bc" || cmd.starts_with("bc ") {
+        let sub = if cmd.starts_with("bloodcraft ") {
+            cmd[11u64..cmd.len()].trim()
+        } else if cmd.starts_with("bc ") {
+            cmd[3u64..cmd.len()].trim()
+        } else {
+            ""
+        }
+        c.chat_out.push("ADMIN:BC|$sub")
+    } else if cmd == "effects" {
+        c.chat_out.push("Effects: ${bloodcraft.effects.describe(c.effects)}")
+    } else if cmd.starts_with("effect ") {
+        let rest = cmd[7u64..cmd.len()].trim()
+        let parts = rest.split(" ")
+        if parts.len() > 0u64 && parts[0] == "clear" {
+            c.effects.clear()
+            c.chat_out.push("Cleared all effects")
+        } else {
+            let start = if parts.len() > 0u64 && parts[0] == "give" { 1u64 } else { 0u64 }
+            if parts.len() <= start {
+                c.chat_out.push("Usage: /effect give <effect> [seconds] [amplifier] | /effect clear")
+            } else {
+                let name = parts[start]
+                let id = bloodcraft.effects.id_of(name)
+                if id == 0u8 {
+                    c.chat_out.push("Unknown effect: $name")
+                } else {
+                    let secs = if parts.len() > start + 1u64 { bloodcraft.conn.parse_num(parts[start + 1u64]).to_u64() } else { 30u64 }
+                    let amp = if parts.len() > start + 2u64 { bloodcraft.conn.parse_num(parts[start + 2u64]).to_u64() } else { 0u64 }
+                    if secs == 0u64 {
+                        let _ = bloodcraft.effects.remove(mut c.effects, id)
+                        c.chat_out.push("Removed effect $name")
+                    } else {
+                        bloodcraft.effects.apply(mut c.effects, id, secs, amp.to_u8())
+                        c.chat_out.push("Applied $name (${secs}s, amplifier $amp)")
+                    }
+                }
+            }
+        }
     } else if cmd.starts_with("weather ") {
         let which = cmd[8u64..cmd.len()].trim()
         if which == "rain" || which == "thunder" {
@@ -899,6 +949,19 @@ fn item_by_name(v: bloodcraft.versions.Version, name: str) -> u64 {
     else if name == "stone_pickaxe" { v.item_stone_pickaxe }
     else if name == "diamond_pickaxe" { v.item_diamond_pickaxe }
     else if name == "diamond_axe" { v.item_diamond_axe }
+    else if name == "wooden_hoe" { v.item_wooden_hoe }
+    else if name == "stone_axe" { v.item_stone_axe }
+    else if name == "stone_shovel" { v.item_stone_shovel }
+    else if name == "stone_hoe" { v.item_stone_hoe }
+    else if name == "iron_axe" { v.item_iron_axe }
+    else if name == "iron_shovel" { v.item_iron_shovel }
+    else if name == "iron_hoe" { v.item_iron_hoe }
+    else if name == "diamond_shovel" { v.item_diamond_shovel }
+    else if name == "diamond_hoe" { v.item_diamond_hoe }
+    else if name == "golden_pickaxe" { v.item_golden_pickaxe }
+    else if name == "golden_sword" { v.item_golden_sword }
+    else if name == "melon_slice" { v.item_melon_slice }
+    else if name == "pumpkin_pie" { v.item_pumpkin_pie }
     else { 0u64 }
 }
 
@@ -916,28 +979,29 @@ fn craft_recipe(mut c: Conn, recipe: u64) {
 
 
 /// Right-click use for food items: consumes one and restores health/food.
+/// Food values and side effects come from the shared effects.food_stats table.
 fn use_held_item(mut c: Conn) {
     let slot = 36u64 + c.held_slot.to_u64()
     let v = c.version
     let item = if slot < c.inv.len() { c.inv[slot].item } else { 0u64 }
-    let heal = 0.0f64
-    let food = 0u64
-    if item == v.item_apple { heal = 2.0f64; food = 4u64 }
-    else if item == v.item_bread { heal = 1.0f64; food = 5u64 }
-    else if item == v.item_cooked_beef { heal = 3.0f64; food = 8u64 }
-    else if item == v.item_golden_apple { heal = 6.0f64; food = 4u64 }
-    else if item == v.item_rotten_flesh { heal = -1.0f64; food = 2u64 }
-    if food == 0u64 { return }
+    let stats = bloodcraft.effects.food_stats(item, v)
+    if stats.food == 0u64 { return }
     if c.inv[slot].count == 0u64 { return }
     c.inv[slot].count -= 1u64
     if c.inv[slot].count == 0u64 { c.inv[slot].item = 0u64 }
-    if c.food < 20u64 { c.food += food; if c.food > 20u64 { c.food = 20u64 } }
-    if heal > 0.0f64 && !c.dead {
-        c.hp += heal
+    if c.food < 20u64 {
+        c.food += stats.food
+        if c.food > 20u64 { c.food = 20u64 }
+    }
+    if stats.heal > 0.0f64 && !c.dead {
+        c.hp += stats.heal
         if c.hp > c.max_hp { c.hp = c.max_hp }
         c.send(bloodcraft.packets.play_update_health(c.version, c.hp.to_f32()))
-    } else if heal < 0.0f64 && !c.dead {
-        bloodcraft.conn.hurt(mut c, heal * -1.0f64, "You ate rotten flesh")
+    } else if stats.heal < 0.0f64 && !c.dead {
+        bloodcraft.conn.hurt_raw(mut c, stats.heal * -1.0f64, "You ate rotten flesh")
+    }
+    if stats.effect != 0u8 && stats.effect_secs > 0u64 {
+        bloodcraft.effects.apply(mut c.effects, stats.effect, stats.effect_secs, stats.amplifier)
     }
     bloodcraft.conn.sync_inventory(mut c)
 }
@@ -958,13 +1022,24 @@ fn fall_and_void(mut c: Conn, old_y: f64) {
     }
 }
 
-/// Applies damage to a player and sends health/death packets.
+/// Applies damage through armor, Resistance and protection, then sends
+/// health/death packets.
 pub fn hurt(mut c: Conn, amount: f64, message: str) {
+    if c.dead || c.gamemode == 1u8 { return }
+    let (armor, toughness, protection) = bloodcraft.effects.armor_stats(c.inv, c.version)
+    let reduced = bloodcraft.effects.reduce_damage(amount, armor, toughness, protection, c.effects)
+    bloodcraft.conn.hurt_raw(mut c, reduced, message)
+}
+
+/// Applies raw damage that bypasses armor (void, poison, starvation, /kill).
+pub fn hurt_raw(mut c: Conn, amount: f64, message: str) {
     if c.dead || c.gamemode == 1u8 { return }
     c.hp -= amount
     if c.hp <= 0.0f64 {
         c.hp = 0.0f64
         c.dead = true
+        c.died_now = true
+        c.effects.clear()
         c.deaths += 1u64
         c.send(bloodcraft.packets.play_update_health(c.version, 0.0f32))
         c.send(bloodcraft.packets.play_death_combat_event(c.version, c.entity_id, message))
@@ -979,6 +1054,7 @@ pub fn respawn_player(mut c: Conn) {
     c.dead = false
     c.hp = c.max_hp
     c.food = 20u64
+    c.effects.clear()
     c.dimension = 0u64
     c.dimension_name = "minecraft:overworld"
     let spawn_y = bloodcraft.terrain.height_at(0i64, 0i64) + 1i64
@@ -1013,6 +1089,7 @@ pub fn change_dimension(mut c: Conn, which: str) {
     }
     c.dimension = dim
     c.dimension_name = name.clone()
+    c.effects.clear()
     c.dimension_changed = true
     c.send(bloodcraft.packets.play_respawn(c.version, dim, name))
     let spawn_y = bloodcraft.terrain.height_at(0i64, 0i64) + 1i64
@@ -1085,8 +1162,8 @@ pub fn give_starter_items(mut c: Conn) {
 /// Grants experience, levels every 100 points and updates the client bar.
 pub fn add_xp(mut c: Conn, amount: u64) {
     c.xp_total += amount
-    c.xp_level = c.xp_total / 100u64
-    c.xp_bar = ((c.xp_total % 100u64).to_f64() / 100.0f64).to_f32()
+    c.xp_level = bloodcraft.progression.level_for_xp(c.xp_total)
+    c.xp_bar = bloodcraft.progression.xp_progress(c.xp_total)
     c.send(bloodcraft.packets.play_experience(c.version, c.xp_bar, c.xp_level, c.xp_total))
 }
 
@@ -1273,4 +1350,42 @@ test "block dig turns the clicked block into air" {
     assert edits[0].y == 61i64
     assert edits[0].state == bloodcraft.world.AIR
 
+}
+
+test "armor reduces incoming hurt and effects command manages statuses" {
+    let c = bloodcraft.conn.Conn.new(1i32)
+    c.state = .Play
+    let v = c.version
+    c.inv[6u64] = bloodcraft.gameplay.Stack { item: v.item_iron_chestplate, count: 1u64 }
+    bloodcraft.conn.hurt(mut c, 10.0f64, "hit")
+    // 6 armor, 2 toughness, protection 1 -> 10 * (1 - 0.08) * 0.96 = 8.832
+    assert c.hp > 11.0f64 && c.hp < 11.2f64
+    let bare = bloodcraft.conn.Conn.new(2i32)
+    bare.state = .Play
+    bloodcraft.conn.hurt(mut bare, 10.0f64, "hit")
+    assert bare.hp == 10.0f64
+    let e = bloodcraft.conn.Conn.new(3i32)
+    e.state = .Play
+    bloodcraft.conn.run_command(mut e, "effect give strength 10 1")
+    assert bloodcraft.effects.has(e.effects, bloodcraft.effects.STRENGTH)
+    assert bloodcraft.effects.amplifier_of(e.effects, bloodcraft.effects.STRENGTH) == 1i64
+    bloodcraft.conn.run_command(mut e, "effect clear")
+    assert e.effects.len() == 0u64
+}
+
+test "experience curve levels and hotbar food applies effects" {
+    let c = bloodcraft.conn.Conn.new(1i32)
+    c.state = .Play
+    let v = c.version
+    c.inv[36u64] = bloodcraft.gameplay.Stack { item: v.item_golden_apple, count: 1u64 }
+    c.food = 10u64
+    c.hp = 10.0f64
+    bloodcraft.conn.use_held_item(mut c)
+    assert c.food == 14u64
+    assert c.hp == 16.0f64
+    assert bloodcraft.effects.has(c.effects, bloodcraft.effects.ABSORPTION)
+    assert c.inv[36u64].count == 0u64
+    bloodcraft.conn.add_xp(mut c, 394u64)
+    assert c.xp_level == 17u64
+    assert c.xp_total == 394u64
 }

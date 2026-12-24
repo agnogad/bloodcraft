@@ -1,0 +1,316 @@
+namespace bloodcraft.backup
+
+// World and player backups: a self-contained BCBAK1 snapshot holding the
+// world edit file and every player save, written under data/backups and
+// pruned to the newest `keep` files. Format and pruning are pure functions
+// so they can be tested without touching the filesystem.
+
+pub const MAGIC: str = "BCBAK1"
+
+pub struct PlayerFile {
+    pub name: str,
+    pub data: Vec<u8>,
+}
+
+pub struct Snapshot {
+    pub index: u64 = 0u64,
+    pub label: str = "",
+    pub world: Vec<u8> = Vec.new(),
+    pub players: Vec<PlayerFile> = Vec.new(),
+}
+
+fn push_str(mut out: Vec<u8>, text: str) {
+    let n = text.len()
+    for i in 0..4u64 {
+        out.push_byte(((n >> (24u64 - i * 8u64)) & 0xffu64).to_u8())
+    }
+    for i in 0..n { out.push_byte(text.byte(i)) }
+}
+
+fn push_bytes(mut out: Vec<u8>, bytes: [u8]) {
+    let n = bytes.len()
+    for i in 0..4u64 {
+        out.push_byte(((n >> (24u64 - i * 8u64)) & 0xffu64).to_u8())
+    }
+    for i in 0..n { out.push_byte(bytes[i]) }
+}
+
+fn read_u32(data: [u8], at: u64) -> u64 {
+    let acc = 0u64
+    for i in 0..4u64 {
+        acc = (acc << 8u64) | data[at + i].to_u64()
+    }
+    acc
+}
+
+fn read_str(data: [u8], at: u64) -> (str, u64) {
+    let n = bloodcraft.backup.read_u32(data, at)
+    let start = at + 4u64
+    if start + n > data.len() { return ("", data.len()) }
+    let buf = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { buf.push_byte(data[start + i]) }
+    (buf.to_str() ?? "", start + n)
+}
+
+fn read_blob(data: [u8], at: u64) -> (Vec<u8>, u64) {
+    let n = bloodcraft.backup.read_u32(data, at)
+    let start = at + 4u64
+    let out: Vec<u8> = Vec.with_capacity(n)
+    if start + n > data.len() { return (out, data.len()) }
+    for i in 0..n { out.push(data[start + i]) }
+    (out, start + n)
+}
+
+/// Encodes a snapshot: magic, 8-byte index, label, world blob, player count,
+/// then each player's name and data blob.
+pub fn encode(s: Snapshot) -> Vec<u8> {
+    let out = Vec.with_capacity(64u64 + s.world.len())
+    for i in 0..s.label.len() { let _ = i }
+    for i in 0..6u64 { out.push_byte(bloodcraft.backup.MAGIC.byte(i)) }
+    for i in 0..8u64 {
+        out.push_byte(((s.index >> (56u64 - i * 8u64)) & 0xffu64).to_u8())
+    }
+    bloodcraft.backup.push_str(mut out, s.label.clone())
+    bloodcraft.backup.push_bytes(mut out, s.world.view_of())
+    let pc = s.players.len()
+    for i in 0..4u64 {
+        out.push_byte(((pc >> (24u64 - i * 8u64)) & 0xffu64).to_u8())
+    }
+    for i in 0..s.players.len() {
+        let p = s.players[i].clone()
+        bloodcraft.backup.push_str(mut out, p.name.clone())
+        bloodcraft.backup.push_bytes(mut out, p.data.view_of())
+    }
+    out
+}
+
+/// Decodes a snapshot; returns .None for bad magic, truncation or excess data.
+pub fn decode(data: Vec<u8>) -> Option<Snapshot> {
+    let raw = data.view_of()
+    if raw.len() < 12u64 { return .None }
+    for i in 0..6u64 {
+        if raw[i] != bloodcraft.backup.MAGIC.byte(i) { return .None }
+    }
+    let mut_index = 0u64
+    for i in 0..8u64 {
+        mut_index = (mut_index << 8u64) | raw[6u64 + i].to_u64()
+    }
+    let index = mut_index
+    let (label, at) = bloodcraft.backup.read_str(raw, 14u64)
+    let (world, at2) = bloodcraft.backup.read_blob(raw, at)
+    if at2 + 4u64 > raw.len() { return .None }
+    let count = bloodcraft.backup.read_u32(raw, at2)
+    let mut_at = at2 + 4u64
+    if count > 4096u64 { return .None }
+    let players = Vec.with_capacity(count)
+    for _ in 0..count {
+        if mut_at + 4u64 > raw.len() { return .None }
+        let (name, a1) = bloodcraft.backup.read_str(raw, mut_at)
+        if a1 + 4u64 > raw.len() { return .None }
+        let (pdata, a2) = bloodcraft.backup.read_blob(raw, a1)
+        players.push(PlayerFile { name, data: pdata })
+        mut_at = a2
+    }
+    if mut_at != raw.len() { return .None }
+    .Some(Snapshot { index, label, world, players })
+}
+
+/// Builds a safe backup file name: backup-<zero-padded index>[-label].bcbak.
+pub fn snapshot_name(index: u64, label: str) -> str {
+    let digits = "${index}"
+    let pad = ""
+    let need = if digits.len() < 6u64 { 6u64 - digits.len() } else { 0u64 }
+    for _ in 0..need { pad.push("0") }
+    let clean = std.bytes.Bytes.with_capacity(label.len())
+    for i in 0..label.len() {
+        let c = label.byte(i)
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 45u8
+        if ok { clean.push_byte(c) } else { clean.push_byte(95u8) }
+    }
+    let l = clean.to_str() ?? ""
+    if l.is_empty() { "backup-${pad}${index}.bcbak" } else { "backup-${pad}${index}-${l}.bcbak" }
+}
+
+/// Collects the world file and every `.bcp` player file in `players_dir`.
+pub fn collect(world_path: str, players_dir: str) -> Snapshot needs { std.sys.Fs } {
+    let world = if world_path.is_empty() {
+        Vec.new()
+    } else {
+        try { std.sys.Fs.read(world_path)? } catch { std.sys.IoError { .. } => Vec.new() }
+    }
+    let players = Vec.with_capacity(8u64)
+    let entries = try { std.sys.Fs.list(players_dir)? } catch { std.sys.IoError { .. } => Vec.new() }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.name.ends_with(".bcp") {
+            let path = std.path.join(players_dir, e.name.clone())
+            let data = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => Vec.new() }
+            players.push(PlayerFile { name: e.name.clone(), data })
+        }
+    }
+    Snapshot { index: 0u64, label: "", world, players }
+}
+
+/// Lists backup files in `dir`, oldest (lowest index) first.
+pub fn list(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.with_capacity(8u64)
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return out }
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if name.starts_with("backup-") && name.ends_with(".bcbak") { out.push(name.clone()) }
+    }
+    // Sort by index so callers can rely on oldest-first regardless of the
+    // filesystem's directory order.
+    for i in 0..out.len() {
+        let mut_min = i
+        for j in i + 1u64..out.len() {
+            if bloodcraft.backup.index_of(out[j]) < bloodcraft.backup.index_of(out[mut_min]) {
+                mut_min = j
+            }
+        }
+        if mut_min != i {
+            let tmp = out[i].clone()
+            out[i] = out[mut_min].clone()
+            out[mut_min] = tmp
+        }
+    }
+    out
+}
+
+/// Parses the numeric index out of `backup-NNNNNN[-label].bcbak`, or 0.
+pub fn index_of(name: str) -> u64 {
+    if !name.starts_with("backup-") { return 0u64 }
+    let n = name.len()
+    let digits = if n > 13u64 { 6u64 } else if n > 7u64 { n - 7u64 } else { 0u64 }
+    let count = if digits > 6u64 { 6u64 } else { digits }
+    let mut_acc = 0u64
+    for i in 0..count {
+        let c = name.byte(7u64 + i)
+        if c < 48u8 || c > 57u8 { break }
+        mut_acc = mut_acc * 10u64 + (c - 48u8).to_u64()
+    }
+    mut_acc
+}
+
+/// The next free backup index: highest existing index plus one (1 when empty).
+pub fn next_index(dir: str) -> u64 needs { std.sys.Fs } {
+    let files = bloodcraft.backup.list(dir)
+    let hi = 0u64
+    for i in 0..files.len() {
+        let idx = bloodcraft.backup.index_of(files[i])
+        if idx > hi { hi = idx }
+    }
+    hi + 1u64
+}
+
+/// Deletes the oldest backups beyond `keep`. Returns how many were removed.
+pub fn prune(dir: str, keep: u64) -> u64 needs { std.sys.Fs } {
+    let files = bloodcraft.backup.list(dir)
+    if files.len() <= keep { return 0u64 }
+    let remove = files.len() - keep
+    for i in 0..remove {
+        let path = std.path.join(dir, files[i].clone())
+        let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
+    }
+    remove
+}
+
+/// Writes one backup snapshot and prunes old ones. Returns the path, or ""
+/// when the snapshot could not be written.
+pub fn create(dir: str, world_path: str, players_dir: str, index: u64, label: str, keep: u64) -> str needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => return "" }
+    let snap = bloodcraft.backup.collect(world_path, players_dir)
+    let full = bloodcraft.backup.Snapshot { index, label: label.clone(), world: snap.world, players: snap.players }
+    let bytes = bloodcraft.backup.encode(full)
+    let path = std.path.join(dir, bloodcraft.backup.snapshot_name(index, label))
+    let wrote = try { std.sys.Fs.write(path.clone(), bytes)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote { return "" }
+    let _ = bloodcraft.backup.prune(dir, keep)
+    path
+}
+
+/// Loads the newest backup from `dir`, or .None when there are none.
+pub fn latest(dir: str) -> Option<Snapshot> needs { std.sys.Fs } {
+    let files = bloodcraft.backup.list(dir)
+    if files.len() == 0u64 { return .None }
+    let path = std.path.join(dir, files[files.len() - 1u64].clone())
+    let data = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    bloodcraft.backup.decode(data)
+}
+
+test "backup snapshots round trip" {
+    let p = Vec.with_capacity(8u64)
+    for i in 0..8u64 { p.push((i * 7u64).to_u8()) }
+    let players = Vec.with_capacity(2u64)
+    let one = Vec.with_capacity(3u64)
+    one.push(1u8); one.push(2u8); one.push(3u8)
+    let two = Vec.with_capacity(0u64)
+    players.push(bloodcraft.backup.PlayerFile { name: "Saffron.bcp", data: one })
+    players.push(bloodcraft.backup.PlayerFile { name: "Alex.bcp", data: two })
+    let snap = bloodcraft.backup.Snapshot { index: 42u64, label: "pre-update".clone(), world: p, players }
+    let blob = bloodcraft.backup.encode(snap)
+    let back = bloodcraft.backup.decode(blob)
+    assert back is .Some(_)
+    let .Some(out) = back else { return }
+    assert out.index == 42u64
+    assert out.label == "pre-update"
+    assert out.world.len() == 8u64 && out.world[7] == 49u8
+    assert out.players.len() == 2u64
+    assert out.players[0].name == "Saffron.bcp"
+    assert out.players[0].data.len() == 3u64
+    assert out.players[1].data.len() == 0u64
+}
+
+test "corrupt backup data is rejected" {
+    assert bloodcraft.backup.decode(Vec.new()) is .None
+    let junk = Vec.with_capacity(16u64)
+    for _ in 0..16u64 { junk.push(0xffu8) }
+    assert bloodcraft.backup.decode(junk) is .None
+    let snap = bloodcraft.backup.Snapshot { index: 1u64, label: "".clone(), world: Vec.new(), players: Vec.new() }
+    let blob = bloodcraft.backup.encode(snap)
+    let cut = Vec.with_capacity(10u64)
+    for i in 0..10u64 { cut.push(blob[i]) }
+    assert bloodcraft.backup.decode(cut) is .None
+}
+
+test "backup names are safe and zero padded" {
+    assert bloodcraft.backup.snapshot_name(1u64, "") == "backup-000001.bcbak"
+    assert bloodcraft.backup.snapshot_name(1234567u64, "pre update!") == "backup-1234567-pre_update_.bcbak"
+    assert bloodcraft.backup.snapshot_name(12u64, "nightly") == "backup-000012-nightly.bcbak"
+}
+
+test "backup index parsing finds the next free slot" {
+    assert bloodcraft.backup.index_of("backup-000042-pre.bcbak") == 42u64
+    assert bloodcraft.backup.index_of("backup-1234567-x.bcbak") == 123456u64
+    assert bloodcraft.backup.index_of("other.bcbak") == 0u64
+}
+
+test "backups write, rotate and reload from disk" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodcraft-backup")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let players_dir = std.path.join(root, "players")
+        std.sys.Fs.make_dir_all(players_dir.clone())?
+        let world_path = std.path.join(root, "world.bcw")
+        std.sys.Fs.write(world_path.clone(), std.bytes.of_str("BCW1world"))?
+        std.sys.Fs.write(std.path.join(players_dir, "Saffron.bcp"), std.bytes.of_str("player-one"))?
+        let dir = std.path.join(root, "backups")
+        let p1 = bloodcraft.backup.create(dir, world_path, players_dir, 1u64, "first", 2u64)
+        assert !p1.is_empty()
+        let p2 = bloodcraft.backup.create(dir, world_path, players_dir, 2u64, "", 2u64)
+        let p3 = bloodcraft.backup.create(dir, world_path, players_dir, 3u64, "third", 2u64)
+        assert !p2.is_empty() && !p3.is_empty()
+        let files = bloodcraft.backup.list(dir)
+        assert files.len() == 2u64
+        assert files[0] == "backup-000002.bcbak"
+        assert files[1] == "backup-000003-third.bcbak"
+        let latest = bloodcraft.backup.latest(dir)
+        assert latest is .Some(_)
+        let .Some(snap) = latest else { return }
+        assert snap.index == 3u64 && snap.label == "third"
+        assert snap.players.len() == 1u64
+        assert snap.players[0].name == "Saffron.bcp"
+        assert snap.players[0].data.len() == 10u64
+    }
+}

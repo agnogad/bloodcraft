@@ -1,0 +1,419 @@
+namespace bloodcraft.nbt
+
+// A small Named Binary Tag codec (the format Minecraft uses for player data,
+// chunk data and level.dat). Supports every tag kind needed for player files:
+// compounds, lists, scalar numbers, strings, byte/int/long arrays. The root
+// is always a named TAG_Compound, matching vanilla's .dat files.
+
+pub const TAG_END: u8 = 0u8
+pub const TAG_BYTE: u8 = 1u8
+pub const TAG_SHORT: u8 = 2u8
+pub const TAG_INT: u8 = 3u8
+pub const TAG_LONG: u8 = 4u8
+pub const TAG_FLOAT: u8 = 5u8
+pub const TAG_DOUBLE: u8 = 6u8
+pub const TAG_BYTE_ARRAY: u8 = 7u8
+pub const TAG_STRING: u8 = 8u8
+pub const TAG_LIST: u8 = 9u8
+pub const TAG_COMPOUND: u8 = 10u8
+pub const TAG_INT_ARRAY: u8 = 11u8
+pub const TAG_LONG_ARRAY: u8 = 12u8
+
+pub const MAX_DEPTH: u64 = 64u64
+
+pub struct Tag {
+    pub kind: u8 = 0u8,
+    pub name: str = "",
+    /// Integral value for BYTE/SHORT/INT/LONG.
+    pub int: i64 = 0i64,
+    /// Floating-point value for FLOAT/DOUBLE.
+    pub real: f64 = 0.0f64,
+    /// Text for STRING.
+    pub text: str = "",
+    /// Array payload for BYTE_ARRAY.
+    pub bytes: Vec<u8> = Vec.new(),
+    /// Payload for INT_ARRAY / LONG_ARRAY (stored widened).
+    pub ints: Vec<i64> = Vec.new(),
+    /// Payload for LIST / COMPOUND.
+    pub children: Vec<Tag> = Vec.new(),
+    /// Element kind of a LIST (TAG_END when empty).
+    pub elem_kind: u8 = 0u8,
+}
+
+pub fn byte_(move name: str, value: i64) -> Tag {
+    Tag { kind: bloodcraft.nbt.TAG_BYTE, name, int: value }
+}
+
+pub fn short(move name: str, value: i64) -> Tag {
+    Tag { kind: bloodcraft.nbt.TAG_SHORT, name, int: value }
+}
+
+pub fn int(move name: str, value: i64) -> Tag {
+    Tag { kind: bloodcraft.nbt.TAG_INT, name, int: value }
+}
+
+pub fn long(move name: str, value: i64) -> Tag {
+    Tag { kind: bloodcraft.nbt.TAG_LONG, name, int: value }
+}
+
+pub fn float_(move name: str, value: f64) -> Tag {
+    Tag { kind: bloodcraft.nbt.TAG_FLOAT, name, real: value }
+}
+
+pub fn double(move name: str, value: f64) -> Tag {
+    Tag { kind: bloodcraft.nbt.TAG_DOUBLE, name, real: value }
+}
+
+pub fn string(move name: str, value: str) -> Tag {
+    Tag { kind: bloodcraft.nbt.TAG_STRING, name, text: value.clone() }
+}
+
+pub fn byte_array(move name: str, value: Vec<u8>) -> Tag {
+    Tag { kind: bloodcraft.nbt.TAG_BYTE_ARRAY, name, bytes: value.clone() }
+}
+
+pub fn int_array(move name: str, value: Vec<i64>) -> Tag {
+    Tag { kind: bloodcraft.nbt.TAG_INT_ARRAY, name, ints: value.clone() }
+}
+
+pub fn long_array(move name: str, value: Vec<i64>) -> Tag {
+    Tag { kind: bloodcraft.nbt.TAG_LONG_ARRAY, name, ints: value.clone() }
+}
+
+pub fn list(move name: str, elem_kind: u8, value: Vec<Tag>) -> Tag {
+    Tag { kind: bloodcraft.nbt.TAG_LIST, name, children: value.clone(), elem_kind }
+}
+
+pub fn compound(move name: str, value: Vec<Tag>) -> Tag {
+    Tag { kind: bloodcraft.nbt.TAG_COMPOUND, name, children: value.clone() }
+}
+
+/// Looks up a named child of a compound, or .None.
+pub fn get_tag(root: Tag, name: str) -> Option<Tag> {
+    if root.kind != bloodcraft.nbt.TAG_COMPOUND { return .None }
+    for i in 0..root.children.len() {
+        if root.children[i].name == name { return .Some(root.children[i].clone()) }
+    }
+    .None
+}
+
+fn write_nbt_str(mut w: bloodcraft.protocol.Writer, text: str) {
+    w.u16(text.len().to_u16())
+    w.bytes(std.bytes.of_str(text))
+}
+
+fn write_payload(mut w: bloodcraft.protocol.Writer, tag: Tag) {
+    let k = tag.kind
+    if k == bloodcraft.nbt.TAG_BYTE { w.u8(tag.int.to_u8()) }
+    else if k == bloodcraft.nbt.TAG_SHORT { w.i16(tag.int.to_i16()) }
+    else if k == bloodcraft.nbt.TAG_INT { w.i32(tag.int.to_i32()) }
+    else if k == bloodcraft.nbt.TAG_LONG { w.i64(tag.int) }
+    else if k == bloodcraft.nbt.TAG_FLOAT { w.f32(tag.real.to_f32()) }
+    else if k == bloodcraft.nbt.TAG_DOUBLE { w.f64(tag.real) }
+    else if k == bloodcraft.nbt.TAG_BYTE_ARRAY {
+        w.i32(tag.bytes.len().to_i32())
+        w.bytes(tag.bytes.view_of())
+    } else if k == bloodcraft.nbt.TAG_STRING {
+        bloodcraft.nbt.write_nbt_str(mut w, tag.text)
+    } else if k == bloodcraft.nbt.TAG_LIST {
+        let elem = if tag.elem_kind != 0u8 {
+            tag.elem_kind
+        } else if tag.children.len() > 0u64 {
+            tag.children[0].kind
+        } else {
+            bloodcraft.nbt.TAG_END
+        }
+        w.u8(elem)
+        w.i32(tag.children.len().to_i32())
+        for i in 0..tag.children.len() {
+            bloodcraft.nbt.write_payload(mut w, tag.children[i].clone())
+        }
+    } else if k == bloodcraft.nbt.TAG_COMPOUND {
+        for i in 0..tag.children.len() {
+            let child = tag.children[i].clone()
+            w.u8(child.kind)
+            bloodcraft.nbt.write_nbt_str(mut w, child.name)
+            bloodcraft.nbt.write_payload(mut w, child)
+        }
+        w.u8(bloodcraft.nbt.TAG_END)
+    } else if k == bloodcraft.nbt.TAG_INT_ARRAY {
+        w.i32(tag.ints.len().to_i32())
+        for i in 0..tag.ints.len() { w.i32(tag.ints[i].to_i32()) }
+    } else if k == bloodcraft.nbt.TAG_LONG_ARRAY {
+        w.i32(tag.ints.len().to_i32())
+        for i in 0..tag.ints.len() { w.i64(tag.ints[i]) }
+    }
+}
+
+/// Encodes a root compound as an uncompressed NBT blob.
+pub fn encode(root: Tag) -> Vec<u8> {
+    let w = bloodcraft.protocol.Writer.with_capacity(256u64)
+    w.u8(root.kind)
+    bloodcraft.nbt.write_nbt_str(mut w, root.name)
+    bloodcraft.nbt.write_payload(mut w, root)
+    w.view().to_vec()
+}
+
+fn read_nbt_str(mut r: bloodcraft.protocol.Reader) -> Option<str> {
+    if r.remaining() < 2u64 { return .None }
+    let n = r.u16().to_u64()
+    if r.remaining() < n { return .None }
+    let raw = r.bytes(n)
+    let s = std.bytes.Bytes.with_capacity(n)
+    s.push_bytes(raw.view_of())
+    .Some(s.to_str() ?? "")
+}
+
+fn read_payload(mut r: bloodcraft.protocol.Reader, kind: u8, depth: u64) -> Option<Tag> {
+    if depth > bloodcraft.nbt.MAX_DEPTH { return .None }
+    if kind == bloodcraft.nbt.TAG_BYTE {
+        if r.remaining() < 1u64 { return .None }
+        return .Some(Tag { kind, int: r.u8().to_i64() })
+    }
+    if kind == bloodcraft.nbt.TAG_SHORT {
+        if r.remaining() < 2u64 { return .None }
+        return .Some(Tag { kind, int: r.u16().to_i64() })
+    }
+    if kind == bloodcraft.nbt.TAG_INT {
+        if r.remaining() < 4u64 { return .None }
+        return .Some(Tag { kind, int: r.i32().to_i64() })
+    }
+    if kind == bloodcraft.nbt.TAG_LONG {
+        if r.remaining() < 8u64 { return .None }
+        return .Some(Tag { kind, int: r.i64() })
+    }
+    if kind == bloodcraft.nbt.TAG_FLOAT {
+        if r.remaining() < 4u64 { return .None }
+        return .Some(Tag { kind, real: r.f32().to_f64() })
+    }
+    if kind == bloodcraft.nbt.TAG_DOUBLE {
+        if r.remaining() < 8u64 { return .None }
+        return .Some(Tag { kind, real: r.f64() })
+    }
+    if kind == bloodcraft.nbt.TAG_BYTE_ARRAY {
+        if r.remaining() < 4u64 { return .None }
+        let n = r.i32()
+        if n < 0i32 { return .None }
+        if r.remaining() < n.to_u64() { return .None }
+        return .Some(Tag { kind, bytes: r.bytes(n.to_u64()) })
+    }
+    if kind == bloodcraft.nbt.TAG_STRING {
+        let got = bloodcraft.nbt.read_nbt_str(mut r)
+        let .Some(text) = got else { return .None }
+        return .Some(Tag { kind, text })
+    }
+    if kind == bloodcraft.nbt.TAG_LIST {
+        if r.remaining() < 5u64 { return .None }
+        let elem = r.u8()
+        let n = r.i32()
+        if n < 0i32 || n > 65536i32 { return .None }
+        let children = Vec.with_capacity(n.to_u64())
+        for _ in 0..n.to_u64() {
+            let got = bloodcraft.nbt.read_payload(mut r, elem, depth + 1u64)
+            let .Some(t) = got else { return .None }
+            children.push(t)
+        }
+        return .Some(Tag { kind, children, elem_kind: elem })
+    }
+    if kind == bloodcraft.nbt.TAG_COMPOUND {
+        let children = Vec.with_capacity(8u64)
+        loop {
+            if r.remaining() < 1u64 { return .None }
+            let ck = r.u8()
+            if ck == bloodcraft.nbt.TAG_END { break }
+            let got_name = bloodcraft.nbt.read_nbt_str(mut r)
+            let .Some(cname) = got_name else { return .None }
+            let got = bloodcraft.nbt.read_payload(mut r, ck, depth + 1u64)
+            let .Some(t) = got else { return .None }
+            let mut_t = t
+            mut_t.name = cname
+            children.push(mut_t)
+        }
+        return .Some(Tag { kind, children })
+    }
+    if kind == bloodcraft.nbt.TAG_INT_ARRAY {
+        if r.remaining() < 4u64 { return .None }
+        let n = r.i32()
+        if n < 0i32 || n > 65536i32 { return .None }
+        if r.remaining() < n.to_u64() * 4u64 { return .None }
+        let ints = Vec.with_capacity(n.to_u64())
+        for _ in 0..n.to_u64() { ints.push(r.i32().to_i64()) }
+        return .Some(Tag { kind, ints })
+    }
+    if kind == bloodcraft.nbt.TAG_LONG_ARRAY {
+        if r.remaining() < 4u64 { return .None }
+        let n = r.i32()
+        if n < 0i32 || n > 65536i32 { return .None }
+        if r.remaining() < n.to_u64() * 8u64 { return .None }
+        let ints = Vec.with_capacity(n.to_u64())
+        for _ in 0..n.to_u64() { ints.push(r.i64()) }
+        return .Some(Tag { kind, ints })
+    }
+    .None
+}
+
+/// Decodes an uncompressed root compound. Rejects truncated data, trailing
+/// bytes and unknown tag kinds.
+pub fn decode(data: Vec<u8>) -> Option<Tag> {
+    if data.len() < 4u64 { return .None }
+    let r = bloodcraft.protocol.Reader.new(data.clone())
+    let kind = r.u8()
+    if kind != bloodcraft.nbt.TAG_COMPOUND { return .None }
+    let got_name = bloodcraft.nbt.read_nbt_str(mut r)
+    let .Some(name) = got_name else { return .None }
+    let root = bloodcraft.nbt.read_payload(mut r, kind, 0u64)
+    let .Some(tag) = root else { return .None }
+    if bloodcraft.protocol.Reader.pos(r) != data.len() { return .None }
+    let mut_t = tag
+    mut_t.name = name
+    .Some(mut_t)
+}
+
+/// Serialises a player's saved state into a vanilla-shaped NBT compound:
+/// Pos, Health, foodLevel, playerGameType, Dimension, Inventory, Stats, Xp.
+pub fn player_to_nbt(c: bloodcraft.conn.Conn) -> Tag {
+    let d = bloodcraft.playerdb.PlayerData {
+        x: c.x, y: c.y, z: c.z, yaw: c.yaw, pitch: c.pitch,
+        hp: c.hp, food: c.food, gamemode: c.gamemode,
+        dimension: c.dimension, dimension_name: c.dimension_name.clone(),
+        blocks_mined: c.blocks_mined, blocks_placed: c.blocks_placed,
+        crafted: c.crafted, mobs_killed: c.mobs_killed, deaths: c.deaths,
+        xp_total: c.xp_total, xp_level: c.xp_level, inv: c.inv.clone(),
+    }
+    bloodcraft.nbt.playerdata_to_nbt(d)
+}
+
+pub fn playerdata_to_nbt(d: bloodcraft.playerdb.PlayerData) -> Tag {
+    let inv = Vec.with_capacity(16u64)
+    for i in 0..d.inv.len() {
+        let st = d.inv[i]
+        if st.count > 0u64 && st.item != 0u64 {
+            let entry = Vec.with_capacity(3u64)
+            entry.push(bloodcraft.nbt.byte_("Slot", i.to_i64()))
+            entry.push(bloodcraft.nbt.int("ItemId", st.item.to_i64()))
+            entry.push(bloodcraft.nbt.byte_("Count", st.count.to_i64()))
+            inv.push(bloodcraft.nbt.compound("", entry))
+        }
+    }
+    let pos = Vec.with_capacity(5u64)
+    pos.push(bloodcraft.nbt.double("X", d.x))
+    pos.push(bloodcraft.nbt.double("Y", d.y))
+    pos.push(bloodcraft.nbt.double("Z", d.z))
+    pos.push(bloodcraft.nbt.double("Yaw", d.yaw.to_f64()))
+    pos.push(bloodcraft.nbt.double("Pitch", d.pitch.to_f64()))
+    let stats = Vec.with_capacity(5u64)
+    stats.push(bloodcraft.nbt.int("BlocksMined", d.blocks_mined.to_i64()))
+    stats.push(bloodcraft.nbt.int("BlocksPlaced", d.blocks_placed.to_i64()))
+    stats.push(bloodcraft.nbt.int("Crafted", d.crafted.to_i64()))
+    stats.push(bloodcraft.nbt.int("MobsKilled", d.mobs_killed.to_i64()))
+    stats.push(bloodcraft.nbt.int("Deaths", d.deaths.to_i64()))
+    let player = Vec.with_capacity(12u64)
+    player.push(bloodcraft.nbt.int("DataVersion", 4189i64))
+    player.push(bloodcraft.nbt.list("Pos", bloodcraft.nbt.TAG_DOUBLE, pos))
+    player.push(bloodcraft.nbt.double("X", d.x))
+    player.push(bloodcraft.nbt.double("Y", d.y))
+    player.push(bloodcraft.nbt.double("Z", d.z))
+    player.push(bloodcraft.nbt.double("Health", d.hp))
+    player.push(bloodcraft.nbt.int("foodLevel", d.food.to_i64()))
+    player.push(bloodcraft.nbt.int("playerGameType", d.gamemode.to_i64()))
+    player.push(bloodcraft.nbt.int("Dimension", d.dimension.to_i64()))
+    player.push(bloodcraft.nbt.string("DimensionName", d.dimension_name.clone()))
+    player.push(bloodcraft.nbt.list("Inventory", bloodcraft.nbt.TAG_COMPOUND, inv))
+    player.push(bloodcraft.nbt.compound("Stats", stats))
+    player.push(bloodcraft.nbt.int("XpTotal", d.xp_total.to_i64()))
+    player.push(bloodcraft.nbt.int("XpLevel", d.xp_level.to_i64()))
+    let root = Vec.with_capacity(2u64)
+    root.push(bloodcraft.nbt.int("DataVersion", 4189i64))
+    root.push(bloodcraft.nbt.compound("Player", player))
+    bloodcraft.nbt.compound("", root)
+}
+
+test "nbt round trips every scalar and array kind" {
+    let raw = Vec.with_capacity(4u64)
+    raw.push(1u8); raw.push(2u8); raw.push(3u8); raw.push(4u8)
+    let ints = Vec.with_capacity(2u64)
+    ints.push(-7i64); ints.push(42i64)
+    let longs = Vec.with_capacity(2u64)
+    longs.push(9000000000i64); longs.push(-5i64)
+    let list_children = Vec.with_capacity(2u64)
+    list_children.push(bloodcraft.nbt.int("", 1i64))
+    list_children.push(bloodcraft.nbt.int("", 2i64))
+    let nested = Vec.with_capacity(1u64)
+    nested.push(bloodcraft.nbt.string("key", "value"))
+    let root_children = Vec.with_capacity(14u64)
+    root_children.push(bloodcraft.nbt.byte_("byte", 7i64))
+    root_children.push(bloodcraft.nbt.short("short", 300i64))
+    root_children.push(bloodcraft.nbt.int("int", -123456i64))
+    root_children.push(bloodcraft.nbt.long("long", 1234567890123i64))
+    root_children.push(bloodcraft.nbt.float_("float", 1.5f64))
+    root_children.push(bloodcraft.nbt.double("double", -3.25f64))
+    root_children.push(bloodcraft.nbt.string("string", "merhaba"))
+    root_children.push(bloodcraft.nbt.byte_array("barray", raw))
+    root_children.push(bloodcraft.nbt.int_array("iarray", ints))
+    root_children.push(bloodcraft.nbt.long_array("larray", longs))
+    root_children.push(bloodcraft.nbt.list("list", bloodcraft.nbt.TAG_INT, list_children))
+    root_children.push(bloodcraft.nbt.compound("nested", nested))
+    let root = bloodcraft.nbt.compound("", root_children)
+    let blob = bloodcraft.nbt.encode(root)
+    let back = bloodcraft.nbt.decode(blob)
+    assert back is .Some(_)
+    let .Some(out) = back else { return }
+    let .Some(b) = bloodcraft.nbt.get_tag(out.clone(), "byte") else { return }
+    assert b.int == 7i64
+    let .Some(s) = bloodcraft.nbt.get_tag(out.clone(), "string") else { return }
+    assert s.text == "merhaba"
+    let .Some(d) = bloodcraft.nbt.get_tag(out.clone(), "double") else { return }
+    assert d.real == -3.25f64
+    let .Some(a) = bloodcraft.nbt.get_tag(out.clone(), "iarray") else { return }
+    assert a.ints.len() == 2u64 && a.ints[0] == -7i64 && a.ints[1] == 42i64
+    let .Some(la) = bloodcraft.nbt.get_tag(out.clone(), "larray") else { return }
+    assert la.ints[0] == 9000000000i64
+    let .Some(l) = bloodcraft.nbt.get_tag(out.clone(), "list") else { return }
+    assert l.children.len() == 2u64 && l.elem_kind == bloodcraft.nbt.TAG_INT
+    let .Some(n) = bloodcraft.nbt.get_tag(out.clone(), "nested") else { return }
+    assert bloodcraft.nbt.get_tag(n, "key").is_some()
+}
+
+test "nbt rejects truncated and trailing data" {
+    let children = Vec.with_capacity(1u64)
+    children.push(bloodcraft.nbt.int("x", 5i64))
+    let root = bloodcraft.nbt.compound("root", children)
+    let blob = bloodcraft.nbt.encode(root)
+    assert blob.len() > 4u64
+    let short = Vec.with_capacity(3u64)
+    for i in 0..3u64 { short.push(blob[i]) }
+    assert bloodcraft.nbt.decode(short) is .None
+    let extra = Vec.with_capacity(blob.len() + 1u64)
+    for i in 0..blob.len() { extra.push(blob[i]) }
+    extra.push(0u8)
+    assert bloodcraft.nbt.decode(extra) is .None
+    assert bloodcraft.nbt.decode(Vec.new()) is .None
+}
+
+test "player state serialises to NBT" {
+    let c = bloodcraft.conn.Conn.new(1i32)
+    c.x = 12.5f64
+    c.y = 64.0f64
+    c.z = -8.25f64
+    c.hp = 17.5f64
+    c.food = 14u64
+    c.dimension = 3u64
+    c.dimension_name = "minecraft:the_nether".clone()
+    c.xp_total = 350u64
+    c.mobs_killed = 4u64
+    c.inv[36u64] = bloodcraft.gameplay.Stack { item: 7u64, count: 12u64 }
+    let root = bloodcraft.nbt.player_to_nbt(c)
+    let back = bloodcraft.nbt.decode(bloodcraft.nbt.encode(root))
+    assert back is .Some(_)
+    let .Some(out) = back else { return }
+    let .Some(player) = bloodcraft.nbt.get_tag(out, "Player") else { return }
+    let .Some(hp) = bloodcraft.nbt.get_tag(player.clone(), "Health") else { return }
+    assert hp.real == 17.5f64
+    let .Some(dim) = bloodcraft.nbt.get_tag(player.clone(), "DimensionName") else { return }
+    assert dim.text == "minecraft:the_nether"
+    let .Some(inv) = bloodcraft.nbt.get_tag(player.clone(), "Inventory") else { return }
+    assert inv.children.len() == 1u64
+    let .Some(stats) = bloodcraft.nbt.get_tag(player.clone(), "Stats") else { return }
+    let .Some(kills) = bloodcraft.nbt.get_tag(stats, "MobsKilled") else { return }
+    assert kills.int == 4i64
+}

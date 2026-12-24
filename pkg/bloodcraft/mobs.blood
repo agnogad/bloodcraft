@@ -262,6 +262,14 @@ pub fn step_with_target(mut m: Mob, tick: u64, has_target: bool, tx: f64, tz: f6
         let dz = tz - m.z
         let d2 = dx * dx + dz * dz
         if d2 < 256.0f64 {
+            // Skeleton, blaze and ghast attack from range.
+            if d2 >= 4.0f64 && d2 < 256.0f64 && m.attack_cd == 0u64 && (m.kind == bloodcraft.mobs.KIND_SKELETON || m.kind == bloodcraft.mobs.KIND_BLAZE || m.kind == bloodcraft.mobs.KIND_GHAST) {
+                m.attack_cd = 40u64
+                bloodcraft.mobs.steer_to(mut m, tx, tz, 0.04f64)
+                m.y = (bloodcraft.terrain.height_at(m.x.floor().to_i64(), m.z.floor().to_i64()) + 1i64).to_f64()
+                if m.kind == bloodcraft.mobs.KIND_GHAST { return 3i64 }
+                return 2i64
+            }
             if d2 < 4.0f64 {
                 if m.attack_cd == 0u64 {
                     m.attack_cd = 20u64
@@ -336,4 +344,19 @@ test "hostile mobs chase and attack a nearby target" {
 test "animals are not hostile" {
     assert bloodcraft.mobs.is_animal(bloodcraft.mobs.KIND_COW)
     assert !bloodcraft.mobs.is_hostile(bloodcraft.mobs.KIND_COW)
+}
+
+test "skeleton shoots from range instead of closing in" {
+    let m = bloodcraft.mobs.spawn_one(500i32, bloodcraft.mobs.KIND_SKELETON, 10.0f64, 0.0f64)
+    let dmg = bloodcraft.mobs.step_with_target(mut m, 1u64, true, 20.0f64, 0.0f64)
+    assert dmg == 2i64
+    assert m.attack_cd == 40u64
+}
+
+test "ghast hits harder at range and needs to reload" {
+    let m = bloodcraft.mobs.spawn_one(501i32, bloodcraft.mobs.KIND_GHAST, 10.0f64, 0.0f64)
+    let dmg = bloodcraft.mobs.step_with_target(mut m, 1u64, true, 22.0f64, 0.0f64)
+    assert dmg == 3i64
+    let again = bloodcraft.mobs.step_with_target(mut m, 2u64, true, 22.0f64, 0.0f64)
+    assert again == 0i64
 }

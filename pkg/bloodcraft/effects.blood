@@ -1,0 +1,374 @@
+namespace bloodcraft.effects
+
+// Status effects, potions and armor mitigation. Effect ids match the vanilla
+// registry ids so they can be sent to clients unchanged. Durations are stored
+// in seconds and ticked once per second by the survival tick.
+
+pub const SPEED: u8 = 1u8
+pub const SLOWNESS: u8 = 2u8
+pub const HASTE: u8 = 3u8
+pub const MINING_FATIGUE: u8 = 4u8
+pub const STRENGTH: u8 = 5u8
+pub const INSTANT_HEALTH: u8 = 6u8
+pub const INSTANT_DAMAGE: u8 = 7u8
+pub const JUMP_BOOST: u8 = 8u8
+pub const NAUSEA: u8 = 9u8
+pub const REGENERATION: u8 = 10u8
+pub const RESISTANCE: u8 = 11u8
+pub const FIRE_RESISTANCE: u8 = 12u8
+pub const WATER_BREATHING: u8 = 13u8
+pub const INVISIBILITY: u8 = 14u8
+pub const BLINDNESS: u8 = 15u8
+pub const NIGHT_VISION: u8 = 16u8
+pub const HUNGER: u8 = 17u8
+pub const WEAKNESS: u8 = 18u8
+pub const POISON: u8 = 19u8
+pub const WITHER: u8 = 20u8
+pub const HEALTH_BOOST: u8 = 21u8
+pub const ABSORPTION: u8 = 22u8
+pub const SATURATION: u8 = 23u8
+pub const GLOWING: u8 = 24u8
+pub const LEVITATION: u8 = 25u8
+pub const LUCK: u8 = 26u8
+pub const UNLUCK: u8 = 27u8
+pub const SLOW_FALLING: u8 = 28u8
+pub const CONDUIT_POWER: u8 = 29u8
+pub const DOLPHINS_GRACE: u8 = 30u8
+
+pub const MAX_AMPLIFIER: u8 = 255u8
+
+@derive(Copy)
+pub struct ActiveEffect {
+    pub id: u8,
+    pub secs: u64,
+    pub amplifier: u8 = 0u8,
+}
+
+/// Result of eating a food item.
+@derive(Copy)
+pub struct FoodStats {
+    pub heal: f64 = 0.0f64,
+    pub food: u64 = 0u64,
+    pub effect: u8 = 0u8,
+    pub effect_secs: u64 = 0u64,
+    pub amplifier: u8 = 0u8,
+}
+
+pub fn name_of(id: u8) -> str {
+    if id == bloodcraft.effects.SPEED { return "speed" }
+    if id == bloodcraft.effects.SLOWNESS { return "slowness" }
+    if id == bloodcraft.effects.HASTE { return "haste" }
+    if id == bloodcraft.effects.MINING_FATIGUE { return "mining_fatigue" }
+    if id == bloodcraft.effects.STRENGTH { return "strength" }
+    if id == bloodcraft.effects.INSTANT_HEALTH { return "instant_health" }
+    if id == bloodcraft.effects.INSTANT_DAMAGE { return "instant_damage" }
+    if id == bloodcraft.effects.JUMP_BOOST { return "jump_boost" }
+    if id == bloodcraft.effects.NAUSEA { return "nausea" }
+    if id == bloodcraft.effects.REGENERATION { return "regeneration" }
+    if id == bloodcraft.effects.RESISTANCE { return "resistance" }
+    if id == bloodcraft.effects.FIRE_RESISTANCE { return "fire_resistance" }
+    if id == bloodcraft.effects.WATER_BREATHING { return "water_breathing" }
+    if id == bloodcraft.effects.INVISIBILITY { return "invisibility" }
+    if id == bloodcraft.effects.BLINDNESS { return "blindness" }
+    if id == bloodcraft.effects.NIGHT_VISION { return "night_vision" }
+    if id == bloodcraft.effects.HUNGER { return "hunger" }
+    if id == bloodcraft.effects.WEAKNESS { return "weakness" }
+    if id == bloodcraft.effects.POISON { return "poison" }
+    if id == bloodcraft.effects.WITHER { return "wither" }
+    if id == bloodcraft.effects.HEALTH_BOOST { return "health_boost" }
+    if id == bloodcraft.effects.ABSORPTION { return "absorption" }
+    if id == bloodcraft.effects.SATURATION { return "saturation" }
+    if id == bloodcraft.effects.GLOWING { return "glowing" }
+    if id == bloodcraft.effects.LEVITATION { return "levitation" }
+    if id == bloodcraft.effects.LUCK { return "luck" }
+    if id == bloodcraft.effects.UNLUCK { return "unluck" }
+    if id == bloodcraft.effects.SLOW_FALLING { return "slow_falling" }
+    if id == bloodcraft.effects.CONDUIT_POWER { return "conduit_power" }
+    if id == bloodcraft.effects.DOLPHINS_GRACE { return "dolphins_grace" }
+    "unknown"
+}
+
+/// Maps a command name or alias to an effect id, or 0 when unknown.
+pub fn id_of(name: str) -> u8 {
+    if name == "speed" || name == "swiftness" { return bloodcraft.effects.SPEED }
+    if name == "slowness" { return bloodcraft.effects.SLOWNESS }
+    if name == "haste" { return bloodcraft.effects.HASTE }
+    if name == "mining_fatigue" || name == "fatigue" { return bloodcraft.effects.MINING_FATIGUE }
+    if name == "strength" { return bloodcraft.effects.STRENGTH }
+    if name == "instant_health" || name == "healing" { return bloodcraft.effects.INSTANT_HEALTH }
+    if name == "instant_damage" || name == "harming" { return bloodcraft.effects.INSTANT_DAMAGE }
+    if name == "jump_boost" || name == "leaping" { return bloodcraft.effects.JUMP_BOOST }
+    if name == "nausea" || name == "confusion" { return bloodcraft.effects.NAUSEA }
+    if name == "regeneration" || name == "regen" { return bloodcraft.effects.REGENERATION }
+    if name == "resistance" { return bloodcraft.effects.RESISTANCE }
+    if name == "fire_resistance" { return bloodcraft.effects.FIRE_RESISTANCE }
+    if name == "water_breathing" { return bloodcraft.effects.WATER_BREATHING }
+    if name == "invisibility" { return bloodcraft.effects.INVISIBILITY }
+    if name == "blindness" { return bloodcraft.effects.BLINDNESS }
+    if name == "night_vision" { return bloodcraft.effects.NIGHT_VISION }
+    if name == "hunger" { return bloodcraft.effects.HUNGER }
+    if name == "weakness" { return bloodcraft.effects.WEAKNESS }
+    if name == "poison" { return bloodcraft.effects.POISON }
+    if name == "wither" { return bloodcraft.effects.WITHER }
+    if name == "health_boost" { return bloodcraft.effects.HEALTH_BOOST }
+    if name == "absorption" { return bloodcraft.effects.ABSORPTION }
+    if name == "saturation" { return bloodcraft.effects.SATURATION }
+    if name == "glowing" { return bloodcraft.effects.GLOWING }
+    if name == "levitation" { return bloodcraft.effects.LEVITATION }
+    if name == "luck" { return bloodcraft.effects.LUCK }
+    if name == "unluck" { return bloodcraft.effects.UNLUCK }
+    if name == "slow_falling" { return bloodcraft.effects.SLOW_FALLING }
+    if name == "conduit_power" { return bloodcraft.effects.CONDUIT_POWER }
+    if name == "dolphins_grace" { return bloodcraft.effects.DOLPHINS_GRACE }
+    0u8
+}
+
+/// Applies or refreshes an effect. A stronger amplifier wins; an equal or
+/// stronger hit refreshes the duration to the longer of the two.
+pub fn apply(mut list: Vec<ActiveEffect>, id: u8, secs: u64, amplifier: u8) {
+    if id == 0u8 { return }
+    let amp = if amplifier > bloodcraft.effects.MAX_AMPLIFIER { bloodcraft.effects.MAX_AMPLIFIER } else { amplifier }
+    for i in 0..list.len() {
+        if list[i].id == id {
+            let old = list[i].amplifier
+            let old_secs = list[i].secs
+            if amp >= old {
+                list[i].amplifier = amp
+                list[i].secs = if secs > old_secs { secs } else { old_secs }
+            } else if secs > old_secs {
+                list[i].secs = secs
+            }
+            return
+        }
+    }
+    list.push(ActiveEffect { id, secs, amplifier: amp })
+}
+
+/// Removes one effect by id; returns true when it was present.
+pub fn remove(mut list: Vec<ActiveEffect>, id: u8) -> bool {
+    for i in 0..list.len() {
+        if list[i].id == id {
+            try { let _ = list.remove(i)? } catch { std.NotFound { .. } => () }
+            return true
+        }
+    }
+    false
+}
+
+pub fn has(list: Vec<ActiveEffect>, id: u8) -> bool { bloodcraft.effects.amplifier_of(list, id) >= 0i64 }
+
+/// Amplifier of an effect, or -1 when absent.
+pub fn amplifier_of(list: Vec<ActiveEffect>, id: u8) -> i64 {
+    for i in 0..list.len() {
+        if list[i].id == id { return list[i].amplifier.to_i64() }
+    }
+    -1i64
+}
+
+/// Seconds left on an effect, or 0 when absent.
+pub fn secs_left(list: Vec<ActiveEffect>, id: u8) -> u64 {
+    for i in 0..list.len() {
+        if list[i].id == id { return list[i].secs }
+    }
+    0u64
+}
+
+/// Decrements every duration by one second and drops expired effects.
+pub fn tick_effects(mut list: Vec<ActiveEffect>) {
+    let kept = Vec.with_capacity(list.len())
+    for i in 0..list.len() {
+        let e = list[i]
+        if e.secs > 1u64 {
+            list[i].secs = e.secs - 1u64
+            kept.push(list[i])
+        }
+    }
+    list.clear()
+    for i in 0..kept.len() { list.push(kept[i]) }
+}
+
+/// Human-readable effect list for /effect list.
+pub fn describe(list: Vec<ActiveEffect>) -> str {
+    if list.len() == 0u64 { return "No active effects" }
+    let out = ""
+    for i in 0..list.len() {
+        if i > 0u64 { out.push(", ") }
+        let e = list[i]
+        out.push("${bloodcraft.effects.name_of(e.id)} ${e.amplifier.to_u64() + 1u64} (${e.secs}s)")
+    }
+    out
+}
+
+/// Health regenerated per second by regeneration effects (before the vanilla
+/// every-other-second cadence is applied by the caller).
+pub fn regen_per_sec(list: Vec<ActiveEffect>) -> f64 {
+    let amp = bloodcraft.effects.amplifier_of(list, bloodcraft.effects.REGENERATION)
+    if amp < 0i64 { return 0.0f64 }
+    1.0f64 + amp.to_f64() * 0.5f64
+}
+
+/// Damage per second from poison or wither, never dropping below 1 HP.
+pub fn damage_per_sec(list: Vec<ActiveEffect>) -> f64 {
+    let poison = bloodcraft.effects.amplifier_of(list, bloodcraft.effects.POISON)
+    let wither = bloodcraft.effects.amplifier_of(list, bloodcraft.effects.WITHER)
+    let mut_d = 0.0f64
+    if poison >= 0i64 { mut_d += 1.0f64 }
+    if wither >= 0i64 { mut_d += 1.0f64 + wither.to_f64() * 0.5f64 }
+    mut_d
+}
+
+/// Reduces one raw hit by armor points (0..20), armor toughness and the
+/// Resistance effect amplifier (-1 when absent). Uses the vanilla formula:
+/// reduction = clamp(armor - damage / (2 + toughness / 4), armor / 5, 20) / 25.
+pub fn mitigate(damage: f64, armor: f64, toughness: f64, resistance_amp: i64) -> f64 {
+    if damage <= 0.0f64 { return 0.0f64 }
+    let a = if armor < 0.0f64 { 0.0f64 } else if armor > 20.0f64 { 20.0f64 } else { armor }
+    let t = if toughness < 0.0f64 { 0.0f64 } else { toughness }
+    let raw = a - damage / (2.0f64 + t / 4.0f64)
+    let floor = a / 5.0f64
+    let mut_red = if raw < floor { floor } else { raw }
+    if mut_red > 20.0f64 { mut_red = 20.0f64 }
+    if mut_red < 0.0f64 { mut_red = 0.0f64 }
+    let mut_out = damage * (1.0f64 - mut_red / 25.0f64)
+    if resistance_amp >= 0i64 {
+        let f = 1.0f64 - (resistance_amp.to_f64() + 1.0f64) * 0.2f64
+        let clamped = if f < 0.0f64 { 0.0f64 } else { f }
+        mut_out = mut_out * clamped
+    }
+    mut_out
+}
+
+/// Protection enchantment reduction: 4% per level, capped at 80%.
+pub fn protection_factor(level: u64) -> f64 {
+    let raw = level.to_f64() * 0.04f64
+    if raw > 0.8f64 { 0.8f64 } else { raw }
+}
+
+/// Armor, toughness and protection points contributed by an inventory's four
+/// armor slots (5 helmet, 6 chestplate, 7 leggings, 8 boots).
+pub fn armor_stats(inv: Vec<bloodcraft.gameplay.Stack>, v: bloodcraft.versions.Version) -> (f64, f64, u64) {
+    let armor = 0.0f64
+    let tough = 0.0f64
+    let prot = 0u64
+    if inv.len() < 9u64 { return (armor, tough, prot) }
+    for slot in 5u64..9u64 {
+        let item = inv[slot].item
+        if item == 0u64 { continue }
+        if item == v.item_leather_helmet { armor += 1.0f64 }
+        else if item == v.item_leather_chestplate { armor += 3.0f64 }
+        else if item == v.item_leather_leggings { armor += 2.0f64 }
+        else if item == v.item_leather_boots { armor += 1.0f64 }
+        else if item == v.item_iron_helmet { armor += 2.0f64; tough += 1.0f64; prot += 1u64 }
+        else if item == v.item_iron_chestplate { armor += 6.0f64; tough += 2.0f64; prot += 1u64 }
+        else if item == v.item_iron_leggings { armor += 5.0f64; tough += 2.0f64; prot += 1u64 }
+        else if item == v.item_iron_boots { armor += 2.0f64; tough += 1.0f64; prot += 1u64 }
+    }
+    (armor, tough, prot)
+}
+
+/// Full damage pipeline: armor formula, Resistance effect, then protection.
+pub fn reduce_damage(damage: f64, armor: f64, toughness: f64, protection_level: u64, list: Vec<ActiveEffect>) -> f64 {
+    let res = bloodcraft.effects.amplifier_of(list, bloodcraft.effects.RESISTANCE)
+    let after_armor = bloodcraft.effects.mitigate(damage, armor, toughness, res)
+    after_armor * (1.0f64 - bloodcraft.effects.protection_factor(protection_level))
+}
+
+/// Food values and side effects for every edible item in the registry.
+pub fn food_stats(item: u64, v: bloodcraft.versions.Version) -> FoodStats {
+    if item == v.item_apple { return FoodStats { heal: 2.0f64, food: 4u64 } }
+    if item == v.item_bread { return FoodStats { heal: 1.0f64, food: 5u64 } }
+    if item == v.item_cooked_beef { return FoodStats { heal: 3.0f64, food: 8u64 } }
+    if item == v.item_golden_apple { return FoodStats { heal: 6.0f64, food: 4u64, effect: bloodcraft.effects.ABSORPTION, effect_secs: 120u64, amplifier: 0u8 } }
+    if item == v.item_golden_carrot { return FoodStats { heal: 3.0f64, food: 6u64 } }
+    if item == v.item_rotten_flesh { return FoodStats { heal: -1.0f64, food: 2u64, effect: bloodcraft.effects.HUNGER, effect_secs: 15u64, amplifier: 0u8 } }
+    if item == v.item_porkchop { return FoodStats { heal: 1.0f64, food: 3u64 } }
+    if item == v.item_beef { return FoodStats { heal: 1.0f64, food: 3u64 } }
+    if item == v.item_chicken { return FoodStats { heal: 1.0f64, food: 2u64 } }
+    if item == v.item_mutton { return FoodStats { heal: 1.0f64, food: 2u64 } }
+    if item == v.item_cooked_porkchop { return FoodStats { heal: 4.0f64, food: 8u64 } }
+    if item == v.item_cooked_chicken { return FoodStats { heal: 3.0f64, food: 6u64 } }
+    if item == v.item_cooked_mutton { return FoodStats { heal: 4.0f64, food: 8u64 } }
+    if item == v.item_potato { return FoodStats { heal: 1.0f64, food: 1u64 } }
+    if item == v.item_carrot { return FoodStats { heal: 2.0f64, food: 3u64 } }
+    if item == v.item_cookie { return FoodStats { heal: 1.0f64, food: 2u64 } }
+    if item == v.item_melon_slice { return FoodStats { heal: 1.0f64, food: 2u64 } }
+    if item == v.item_pumpkin_pie { return FoodStats { heal: 4.0f64, food: 8u64 } }
+    if item == v.item_cake { return FoodStats { heal: 2.0f64, food: 2u64 } }
+    FoodStats {}
+}
+
+test "effects apply, stack amplifiers and expire" {
+    let list = Vec.new<bloodcraft.effects.ActiveEffect>()
+    bloodcraft.effects.apply(mut list, bloodcraft.effects.SPEED, 10u64, 0u8)
+    assert bloodcraft.effects.has(list, bloodcraft.effects.SPEED)
+    assert list.len() == 1u64
+    bloodcraft.effects.apply(mut list, bloodcraft.effects.SPEED, 30u64, 1u8)
+    assert list.len() == 1u64
+    assert bloodcraft.effects.amplifier_of(list, bloodcraft.effects.SPEED) == 1i64
+    assert bloodcraft.effects.secs_left(list, bloodcraft.effects.SPEED) == 30u64
+    for _ in 0..29u64 { bloodcraft.effects.tick_effects(mut list) }
+    assert bloodcraft.effects.has(list, bloodcraft.effects.SPEED)
+    bloodcraft.effects.tick_effects(mut list)
+    assert !bloodcraft.effects.has(list, bloodcraft.effects.SPEED)
+    assert list.len() == 0u64
+}
+
+test "effect names map to ids and back" {
+    assert bloodcraft.effects.id_of("strength") == bloodcraft.effects.STRENGTH
+    assert bloodcraft.effects.id_of("regen") == bloodcraft.effects.REGENERATION
+    assert bloodcraft.effects.name_of(bloodcraft.effects.POISON) == "poison"
+    assert bloodcraft.effects.id_of("not_an_effect") == 0u8
+}
+
+test "armor reduces damage with diminishing returns" {
+    let bare = bloodcraft.effects.mitigate(10.0f64, 0.0f64, 0.0f64, -1i64)
+    let leather = bloodcraft.effects.mitigate(10.0f64, 7.0f64, 0.0f64, -1i64)
+    let iron = bloodcraft.effects.mitigate(10.0f64, 15.0f64, 5.0f64, -1i64)
+    assert bare == 10.0f64
+    assert leather < bare
+    assert iron < leather
+    assert iron > 0.0f64
+    // The 20 armor cap limits mitigation to 80%.
+    let full = bloodcraft.effects.mitigate(1.0f64, 30.0f64, 0.0f64, -1i64)
+    assert full > 0.21f64 && full < 0.23f64
+    // Resistance adds a flat 20% per level and caps at immunity.
+    let resisted = bloodcraft.effects.mitigate(10.0f64, 0.0f64, 0.0f64, 0i64)
+    assert resisted == 8.0f64
+    let immune = bloodcraft.effects.mitigate(10.0f64, 0.0f64, 0.0f64, 10i64)
+    assert immune == 0.0f64
+}
+
+test "armor slots contribute points" {
+    let v = bloodcraft.versions.of(769u64)
+    let inv = bloodcraft.gameplay.empty_inventory()
+    inv[5u64] = bloodcraft.gameplay.Stack { item: v.item_iron_helmet, count: 1u64 }
+    inv[6u64] = bloodcraft.gameplay.Stack { item: v.item_iron_chestplate, count: 1u64 }
+    inv[7u64] = bloodcraft.gameplay.Stack { item: v.item_leather_leggings, count: 1u64 }
+    inv[8u64] = bloodcraft.gameplay.Stack { item: v.item_leather_boots, count: 1u64 }
+    let (armor, tough, prot) = bloodcraft.effects.armor_stats(inv, v)
+    assert armor == 11.0f64
+    assert tough == 3.0f64
+    assert prot == 2u64
+}
+
+test "food table covers cooked and raw foods with effects" {
+    let v = bloodcraft.versions.of(769u64)
+    let apple = bloodcraft.effects.food_stats(v.item_apple, v)
+    assert apple.heal == 2.0f64 && apple.food == 4u64
+    let golden = bloodcraft.effects.food_stats(v.item_golden_apple, v)
+    assert golden.effect == bloodcraft.effects.ABSORPTION
+    let flesh = bloodcraft.effects.food_stats(v.item_rotten_flesh, v)
+    assert flesh.heal < 0.0f64 && flesh.effect == bloodcraft.effects.HUNGER
+    let mutton = bloodcraft.effects.food_stats(v.item_cooked_mutton, v)
+    assert mutton.food == 8u64
+    assert bloodcraft.effects.food_stats(v.item_stone, v).food == 0u64
+}
+
+test "regeneration and poison rates follow amplifiers" {
+    let list = Vec.new<bloodcraft.effects.ActiveEffect>()
+    bloodcraft.effects.apply(mut list, bloodcraft.effects.REGENERATION, 10u64, 1u8)
+    bloodcraft.effects.apply(mut list, bloodcraft.effects.POISON, 10u64, 0u8)
+    assert bloodcraft.effects.regen_per_sec(list) == 1.5f64
+    assert bloodcraft.effects.damage_per_sec(list) == 1.0f64
+    assert bloodcraft.effects.describe(list).contains("regeneration 2")
+}

@@ -1,0 +1,161 @@
+namespace bloodcraft.telemetry
+
+// Tick-time telemetry for /tps, /mspt and /bloodcraft status. The server
+// records the wall time of every tick; a fixed-size ring keeps the last five
+// seconds (100 ticks at 20 TPS) so the numbers stay O(1) to update and read.
+
+/// The target tick length: 50 ms = 20 TPS.
+pub const TICK_NS: u64 = 50000000u64
+/// Samples kept in the rolling window (5 seconds at 20 TPS).
+pub const WINDOW: u64 = 100u64
+
+pub struct Metrics {
+    /// Total ticks observed since start.
+    pub ticks: u64 = 0u64,
+    /// Duration of the most recent tick in nanoseconds.
+    pub last_ns: u64 = 0u64,
+    /// Sum of every tick ever recorded.
+    pub total_ns: u64 = 0u64,
+    /// Longest tick ever recorded.
+    pub peak_ns: u64 = 0u64,
+    /// Ticks that exceeded the 50 ms budget.
+    pub overruns: u64 = 0u64,
+    /// Rolling samples plus the next slot to overwrite.
+    pub samples: Vec<u64> = Vec.new(),
+    pub head: u64 = 0u64,
+}
+
+pub fn Metrics.new() -> Metrics {
+    Metrics { samples: Vec.new() }
+}
+
+/// Records one tick duration in nanoseconds.
+pub fn record(mut m: Metrics, ns: u64) {
+    m.ticks += 1u64
+    m.last_ns = ns
+    m.total_ns += ns
+    if ns > m.peak_ns { m.peak_ns = ns }
+    if ns > bloodcraft.telemetry.TICK_NS { m.overruns += 1u64 }
+    if m.samples.len() < bloodcraft.telemetry.WINDOW {
+        m.samples.push(ns)
+    } else {
+        m.samples[m.head] = ns
+        m.head = (m.head + 1u64) % bloodcraft.telemetry.WINDOW
+    }
+}
+
+fn window_sum(m: Metrics) -> u64 {
+    let sum = 0u64
+    for i in 0..m.samples.len() { sum += m.samples[i] }
+    sum
+}
+
+fn window_min(m: Metrics) -> u64 {
+    if m.samples.len() == 0u64 { return 0u64 }
+    let lo = m.samples[0]
+    for i in 1u64..m.samples.len() {
+        if m.samples[i] < lo { lo = m.samples[i] }
+    }
+    lo
+}
+
+fn window_max(m: Metrics) -> u64 {
+    if m.samples.len() == 0u64 { return 0u64 }
+    let hi = m.samples[0]
+    for i in 1u64..m.samples.len() {
+        if m.samples[i] > hi { hi = m.samples[i] }
+    }
+    hi
+}
+
+pub fn avg_ns(m: Metrics) -> u64 {
+    if m.samples.len() == 0u64 { return 0u64 }
+    bloodcraft.telemetry.window_sum(m) / m.samples.len()
+}
+
+pub fn min_ns(m: Metrics) -> u64 { bloodcraft.telemetry.window_min(m) }
+pub fn max_window_ns(m: Metrics) -> u64 { bloodcraft.telemetry.window_max(m) }
+
+pub fn avg_ms(m: Metrics) -> f64 { bloodcraft.telemetry.avg_ns(m).to_f64() / 1000000.0f64 }
+pub fn min_ms(m: Metrics) -> f64 { bloodcraft.telemetry.min_ns(m).to_f64() / 1000000.0f64 }
+pub fn max_ms(m: Metrics) -> f64 { bloodcraft.telemetry.max_window_ns(m).to_f64() / 1000000.0f64 }
+pub fn last_ms(m: Metrics) -> f64 { m.last_ns.to_f64() / 1000000.0f64 }
+pub fn peak_ms(m: Metrics) -> f64 { m.peak_ns.to_f64() / 1000000.0f64 }
+
+/// Ticks per second over the rolling window, capped at the 20 TPS target.
+pub fn tps(m: Metrics) -> f64 {
+    let avg = bloodcraft.telemetry.avg_ns(m)
+    if avg == 0u64 || avg <= bloodcraft.telemetry.TICK_NS { return 20.0f64 }
+    let raw = 1000000000.0f64 / avg.to_f64()
+    if raw > 20.0f64 { 20.0f64 } else { raw }
+}
+
+/// Full-precision average tick time ever seen.
+pub fn lifetime_avg_ms(m: Metrics) -> f64 {
+    if m.ticks == 0u64 { return 0.0f64 }
+    m.total_ns.to_f64() / m.ticks.to_f64() / 1000000.0f64
+}
+
+/// Uptime in whole seconds, derived from tick count.
+pub fn uptime_secs(m: Metrics) -> u64 { m.ticks / 20u64 }
+
+/// Formats a non-negative float with two decimal places.
+pub fn fmt2(v: f64) -> str {
+    let n = std.f64.round(v * 100.0f64).to_i64()
+    if n < 0i64 { return "-${bloodcraft.telemetry.fmt2(v * -1.0f64)}" }
+    let whole = n / 100i64
+    let frac = n % 100i64
+    if frac < 10i64 { "${whole}.0${frac}" } else { "${whole}.${frac}" }
+}
+
+/// Formats an uptime in a compact human-readable form.
+pub fn fmt_uptime(secs: u64) -> str {
+    let h = secs / 3600u64
+    let m = (secs % 3600u64) / 60u64
+    let s = secs % 60u64
+    if h > 0u64 { "${h}h ${m}m ${s}s" }
+    else if m > 0u64 { "${m}m ${s}s" }
+    else { "${s}s" }
+}
+
+test "an empty metrics window reports a full 20 TPS" {
+    let m = bloodcraft.telemetry.Metrics.new()
+    assert bloodcraft.telemetry.tps(m) == 20.0f64
+    assert bloodcraft.telemetry.avg_ms(m) == 0.0f64
+    assert bloodcraft.telemetry.uptime_secs(m) == 0u64
+}
+
+test "tick samples roll over after the window fills" {
+    let mut_m = bloodcraft.telemetry.Metrics.new()
+    let m = mut_m
+    for i in 0..120u64 {
+        bloodcraft.telemetry.record(mut m, 5000000u64 + i * 1000u64)
+    }
+    assert m.ticks == 120u64
+    assert m.samples.len() == bloodcraft.telemetry.WINDOW
+    // The oldest 20 samples were overwritten by the newest ones.
+    assert bloodcraft.telemetry.min_ms(m) > 5.019f64
+    assert bloodcraft.telemetry.max_ms(m) >= 5.118f64
+    assert bloodcraft.telemetry.tps(m) == 20.0f64
+    assert m.overruns == 0u64
+}
+
+test "overruns count slow ticks and lower TPS" {
+    let m = bloodcraft.telemetry.Metrics.new()
+    for _ in 0..100u64 {
+        bloodcraft.telemetry.record(mut m, 100000000u64)
+    }
+    assert m.overruns == 100u64
+    assert bloodcraft.telemetry.avg_ms(m) == 100.0f64
+    assert bloodcraft.telemetry.tps(m) == 10.0f64
+    assert bloodcraft.telemetry.peak_ms(m) == 100.0f64
+}
+
+test "formatting helpers keep two decimals and compact uptimes" {
+    assert bloodcraft.telemetry.fmt2(1.5f64) == "1.50"
+    assert bloodcraft.telemetry.fmt2(0.096f64) == "0.10"
+    assert bloodcraft.telemetry.fmt2(12.0f64) == "12.00"
+    assert bloodcraft.telemetry.fmt_uptime(3725u64) == "1h 2m 5s"
+    assert bloodcraft.telemetry.fmt_uptime(65u64) == "1m 5s"
+    assert bloodcraft.telemetry.fmt_uptime(9u64) == "9s"
+}
